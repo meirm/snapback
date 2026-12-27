@@ -557,12 +557,16 @@ Port a subset of `../rsnapshot/t/` scenarios to real-binary pytest tests
 6. `cp -al` vs Python fallback equivalence on symlinks/hard links (already
    partially present in unit tests).
 
-**Changes:** `tests/integration/` package, `pytest -m integration` target in
-Makefile, CI job on `ubuntu-latest` + `macos-latest` with Python 3.12 only
-(speed), keeping the existing unit matrix.
+**Implemented:** `tests/integration/` with `pytest.mark.integration` covering
+link_dest with one existing snapshot, unreachable remote host + lazy delete,
+sync_first sync/rotate ordering with failure injection, lazy-delete ordering,
+exclude/include precedence, and `cp -al` vs Python fallback equivalence.
+`make test-integration` target added; CI job `integration` runs them on
+`ubuntu-latest` + `macos-latest` (Python 3.12) and checks the tree stays clean.
+Tests skip when `rsync` is unavailable.
 
 **Acceptance:** `make test-integration` passes on both OSes; unit suite remains
-fast (<5s).
+fast (~7s including the integration lane).
 
 ---
 

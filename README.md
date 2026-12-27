@@ -1418,9 +1418,21 @@ uv pip install -e ".[dev]"
 # Run all tests
 pytest tests/ -v
 
+# Run only the integration tests (real rsync/cp binaries)
+pytest -m integration tests/integration -v
+make test-integration
+
 # Run with coverage
 pytest tests/ --cov=src/snapback --cov-report=html
 ```
+
+The integration lane (`tests/integration/`, marked `integration`) runs the real
+`rsync`/`cp` binaries and covers end-to-end flows that mocks cannot: `link_dest`
+with a single existing snapshot, an unreachable remote host keeping the last
+good snapshot, `sync_first` sync/rotate ordering with failure injection,
+lazy-delete ordering, exclude/include precedence, and `cp -al` vs the Python
+fallback equivalence for symlinks and hard links. Individual tests skip when
+`rsync` is unavailable.
 
 ### Development Setup
 

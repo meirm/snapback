@@ -99,6 +99,53 @@ jobs:
         continue-on-error: true
         run: uv run --frozen ruff format --check src/ tests/
 
+  # ── Integration tests (real rsync/cp) ──────────────────────────────────────
+  integration:
+    name: Integration (${{ matrix.os }}, Python 3.12)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Is the Python implementation on this branch?
+        id: presence
+        run: |
+          if [[ -f pyproject.toml ]]; then
+            echo "found=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=no" >> "$GITHUB_OUTPUT"
+            echo "No pyproject.toml here — skipping integration tests."
+          fi
+
+      - name: Install uv
+        if: steps.presence.outputs.found == 'yes'
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the project and its dev tools
+        if: steps.presence.outputs.found == 'yes'
+        run: uv sync --frozen
+
+      # These tests run the real rsync/cp binaries on both userlands; they skip
+      # individual tests when rsync is unavailable.
+      - name: Integration tests (real binaries)
+        if: steps.presence.outputs.found == 'yes'
+        run: uv run --frozen pytest -m integration tests/integration -q
+
+      - name: Suite must not write into the tree
+        if: steps.presence.outputs.found == 'yes'
+        run: |
+          if [[ -n "$(git status --porcelain)" ]]; then
+            echo "::error::the integration suite modified the working tree:"
+            git status --porcelain
+            exit 1
+          fi
+
   # ── Bash implementation ───────────────────────────────────────────────────
   bash:
     name: Bash (${{ matrix.os }})

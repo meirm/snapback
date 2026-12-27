@@ -4,7 +4,7 @@
 CONTAINER_RUNTIME ?= $(shell command -v podman 2>/dev/null || command -v docker 2>/dev/null || echo "podman")
 COMPOSE_CMD ?= $(shell command -v podman-compose 2>/dev/null || command -v docker-compose 2>/dev/null || echo "docker-compose")
 
-.PHONY: help install install-dev test test-coverage lint format clean build
+.PHONY: help install install-dev test test-integration test-coverage lint format clean build
 .PHONY: docker-build docker-test docker-test-extreme docker-shell docker-clean docker-bench
 .PHONY: podman-build podman-test podman-shell container-build container-test
 
@@ -15,6 +15,7 @@ help:
 	@echo "  make install           - Install snapback using uv"
 	@echo "  make install-dev       - Install in development mode with dev dependencies"
 	@echo "  make test              - Run tests with pytest"
+	@echo "  make test-integration  - Run integration tests (real rsync/cp)"
 	@echo "  make test-coverage     - Run tests with coverage report"
 	@echo "  make lint              - Run code quality checks (ruff)"
 	@echo "  make format            - Format code with ruff"
@@ -46,6 +47,9 @@ install-dev:
 
 test:
 	pytest -v tests/
+
+test-integration:
+	pytest -m integration tests/integration -v
 
 test-coverage:
 	pytest --cov=snapback --cov-report=html --cov-report=term tests/
