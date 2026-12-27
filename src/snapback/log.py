@@ -12,18 +12,35 @@ from typing import Optional
 
 
 class Logger:
-    """Small stdout/stderr logger with optional file mirroring."""
+    """Small stdout/stderr logger with optional file mirroring.
 
-    def __init__(self, log_file: Optional[str] = None, quiet: bool = False):
+    Levels:
+        0 - normal output
+        1 - verbose (``-v``)
+        2 - extra verbose (``-V``)
+        3 - debug (``-D``)
+
+    ``quiet`` (``-q``) suppresses informational/warning stdout output; errors
+    still go to stderr and everything still goes to the log file.
+    """
+
+    def __init__(
+        self,
+        log_file: Optional[str] = None,
+        quiet: bool = False,
+        level: int = 0,
+    ):
         """Create a logger.
 
         Args:
             log_file: Optional path to append timestamped messages to.
-            quiet: When True, informational messages are only written to the
-                log file, not stdout.
+            quiet: When True, informational/warning messages are only written to
+                the log file, not stdout.
+            level: Verbosity level (0..3).
         """
         self.log_file = Path(log_file) if log_file else None
         self.quiet = quiet
+        self.level = int(level or 0)
 
     def _write_file(self, message: str) -> None:
         if not self.log_file:
@@ -37,22 +54,30 @@ class Logger:
             # Logging must never break a backup; fall back to stderr once.
             print(f"Warning: could not write to log file {self.log_file}", file=sys.stderr)
 
-    def _emit(self, message: str, stream, always_stdout: bool = True) -> None:
-        if always_stdout or not self.quiet:
-            print(message, file=stream)
+    def _emit(self, message: str, stream, quietable: bool = True) -> None:
+        if quietable and self.quiet and stream is not sys.stderr:
+            self._write_file(message)
+            return
+        print(message, file=stream)
         self._write_file(message)
 
     def info(self, message: str) -> None:
         """Log an informational message (stdout + log file)."""
-        self._emit(message, sys.stdout, always_stdout=True)
+        self._emit(message, sys.stdout, quietable=True)
 
     def warning(self, message: str) -> None:
         """Log a warning (stdout + log file)."""
-        self._emit(message, sys.stdout, always_stdout=True)
+        self._emit(message, sys.stdout, quietable=True)
 
     def error(self, message: str) -> None:
-        """Log an error (stderr + log file)."""
-        self._emit(message, sys.stderr, always_stdout=True)
+        """Log an error (stderr + log file; never suppressed by quiet)."""
+        self._emit(message, sys.stderr, quietable=False)
+
+    def debug(self, message: str, level: int = 1) -> None:
+        """Log a debug line only when the verbosity level is high enough."""
+        if self.level < level:
+            return
+        self._emit(message, sys.stdout, quietable=True)
 
 
 class _LoggerProxy:
@@ -77,18 +102,23 @@ def get_logger() -> Logger:
     return _current_logger
 
 
-def configure_logging(log_file: Optional[str] = None, quiet: bool = False) -> Logger:
+def configure_logging(
+    log_file: Optional[str] = None,
+    quiet: bool = False,
+    level: int = 0,
+) -> Logger:
     """Replace the active logger.
 
     Args:
         log_file: Optional path to append messages to.
         quiet: Suppress informational stdout output.
+        level: Verbosity level (0 normal, 1 -v, 2 -V, 3 -D).
 
     Returns:
         The newly installed logger.
     """
     global _current_logger
-    _current_logger = Logger(log_file=log_file, quiet=quiet)
+    _current_logger = Logger(log_file=log_file, quiet=quiet, level=level)
     return _current_logger
 
 

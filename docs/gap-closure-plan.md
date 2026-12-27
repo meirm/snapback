@@ -525,15 +525,18 @@ snapback report hour-0 hour-1   # explicit pair (newer, older)
 
 ## Phase 7 — CLI polish (½ day)
 
-- `-v/--verbose`, `-q/--quiet`, `-V/--extra-verbose`, `-D/--debug` global flags
-  wired into `configure_logging()`; `loglevel` config directive maps to the same
-  levels. `-q` suppresses non-error stdout (cron-friendly).
-- `snapback diff-snapshots <a> <b> [path]` exposing the existing
-  `DiffManager.compare_snapshots()`.
-- `snapback configtest --json` (optional) and clearer messages when the config
-  was migrated from rsnapshot.
-- Keep existing global `--dry-run` / `--config` behavior and output strings that
-  tests assert.
+Implemented:
+
+- `-v/--verbose` (repeatable), `-V/--extra-verbose`, `-D/--debug`, `-q/--quiet`
+  global flags wired into `configure_logging()` (levels 0-3). `verbose` and
+  `loglevel` config directives map to the same levels; `-q` suppresses
+  informational/warning stdout while errors still go to stderr (and everything
+  still goes to the log file).
+- Debug lines: `Resolved interval …` (`-v`) and `rsync command: …` (`-V`/`-D`).
+- `snapback diff-snapshots <a> <b> [path]` exposing
+  `DiffManager.compare_snapshots()`; rejects missing snapshots and internal dirs.
+- `snapback configtest --json` machine-readable summary (also unaffected by `-q`).
+- Existing global `--dry-run` / `--config` behavior and output strings preserved.
 
 **Tests:** `tests/test_cli_flags.py` (verbose emits commands; quiet suppresses
 informational stdout but keeps stderr; diff-snapshots exit codes).

@@ -37,6 +37,10 @@ from .utils import (
 )
 
 
+# CLI logging flags parsed in main() and applied when a config is loaded.
+_cli_log = {"quiet": False, "verbose": 0, "debug": False}
+
+
 def create_parser() -> argparse.ArgumentParser:
     """Create the argument parser for snapback.
 
@@ -64,6 +68,31 @@ def create_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="Show what would be done without making changes",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="count",
+        default=0,
+        help="Verbose output (repeat for more detail)",
+    )
+    parser.add_argument(
+        "-V",
+        "--extra-verbose",
+        action="store_true",
+        help="Extra verbose output (equivalent to -vv)",
+    )
+    parser.add_argument(
+        "-D",
+        "--debug",
+        action="store_true",
+        help="Diagnostic output including the rsync command lines",
+    )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Suppress informational output (errors are still printed)",
     )
 
     # Subcommands
@@ -152,9 +181,14 @@ def create_parser() -> argparse.ArgumentParser:
     )
 
     # configtest command
-    subparsers.add_parser(
+    parser_configtest = subparsers.add_parser(
         "configtest",
         help="Validate the configuration and exit",
+    )
+    parser_configtest.add_argument(
+        "--json",
+        action="store_true",
+        help="Output the configuration summary as JSON",
     )
 
     # recover command
@@ -235,6 +269,19 @@ def create_parser() -> argparse.ArgumentParser:
         "--tags",
         action="store_true",
         help="List only tagged snapshots",
+    )
+
+    # diff-snapshots command
+    parser_diff_snapshots = subparsers.add_parser(
+        "diff-snapshots",
+        help="Compare two snapshots (or a path inside them)",
+    )
+    parser_diff_snapshots.add_argument("snapshot_a", help="First snapshot name")
+    parser_diff_snapshots.add_argument("snapshot_b", help="Second snapshot name")
+    parser_diff_snapshots.add_argument(
+        "path",
+        nargs="?",
+        help="Optional path inside the snapshots to compare",
     )
 
     # du command
@@ -328,7 +375,23 @@ def load_config(config_path: str = None) -> Config:
         print(f"Error in configuration: {e}", file=sys.stderr)
         sys.exit(1)
 
-    configure_logging(config.logfile)
+    level = max(0, int(_cli_log.get("verbose", 0)))
+    if _cli_log.get("debug"):
+        level = max(level, 3)
+    if config.verbose:
+        if config.verbose >= 5:
+            level = max(level, 3)
+        elif config.verbose >= 3:
+            level = max(level, 2)
+        else:
+            level = max(level, 1)
+    if config.loglevel >= 9:
+        level = max(level, 2)
+    configure_logging(
+        config.logfile,
+        quiet=bool(_cli_log.get("quiet", False)),
+        level=min(level, 3),
+    )
     return config
 
 
@@ -675,6 +738,37 @@ def cmd_configtest(args: argparse.Namespace) -> int:
         return 1
 
     intervals = ", ".join(f"{name}={count}" for name, count in config.intervals)
+    as_json = getattr(args, "json", False) is True
+    if as_json:
+        payload = {
+            "ok": True,
+            "config_path": config.config_path,
+            "target_base": config.target_base,
+            "intervals": [
+                {"name": name, "retain": count} for name, count in config.intervals
+            ],
+            "sources": [
+                {"source": point.source, "dest": point.dest}
+                for point in config.iter_sources()
+            ],
+            "exec_points": [
+                {
+                    "kind": point.kind,
+                    "command": point.command,
+                    "dest": point.dest,
+                    "importance": point.importance,
+                }
+                for point in config.exec_points
+            ],
+            "lockfile": config.lockfile,
+            "use_lazy_deletes": config.use_lazy_deletes,
+            "sync_first": config.sync_first,
+            "link_dest": config.link_dest,
+            "notes": config.compat_notes,
+        }
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0
+
     print(f"Configuration OK: {config.config_path}")
     print(f"  target base: {config.target_base}")
     print(f"  intervals:   {intervals}")
@@ -898,6 +992,32 @@ def cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_diff_snapshots(args: argparse.Namespace) -> int:
+    """Compare two snapshots (or a path inside them).
+
+    Args:
+        args: Parsed command-line arguments
+
+    Returns:
+        Exit code (0 when the comparison ran, 1 on error)
+    """
+    config = load_config(args.config)
+    for name in (args.snapshot_a, args.snapshot_b):
+        if is_internal_snapshot_dir(name):
+            print(f"Error: not a snapshot: {name}", file=sys.stderr)
+            return 1
+
+    diff_manager = DiffManager(config)
+    try:
+        success = diff_manager.compare_snapshots(
+            args.snapshot_a, args.snapshot_b, getattr(args, "path", None)
+        )
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    return 0 if success else 1
+
+
 def cmd_du(args: argparse.Namespace) -> int:
     """Show disk usage of snapshots.
 
@@ -911,7 +1031,7 @@ def cmd_du(args: argparse.Namespace) -> int:
     base = Path(config.target_base)
     snapshot = getattr(args, "snapshot", None)
     dest = getattr(args, "dest", None)
-    as_json = getattr(args, "json", False)
+    as_json = getattr(args, "json", False) is True
 
     if snapshot:
         if is_internal_snapshot_dir(snapshot):
@@ -945,7 +1065,7 @@ def cmd_report(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     base = Path(config.target_base)
     names = list(getattr(args, "snapshots", None) or [])
-    as_json = getattr(args, "json", False)
+    as_json = getattr(args, "json", False) is True
 
     try:
         if len(names) == 0:
@@ -1010,6 +1130,14 @@ def main() -> int:
     parser = create_parser()
     args = parser.parse_args()
 
+    global _cli_log
+    _cli_log = {
+        "quiet": bool(getattr(args, "quiet", False)),
+        "verbose": int(getattr(args, "verbose", 0) or 0)
+        + (2 if getattr(args, "extra_verbose", False) else 0),
+        "debug": bool(getattr(args, "debug", False)),
+    }
+
     # If no command specified, show help
     if not args.command:
         parser.print_help()
@@ -1034,6 +1162,7 @@ def main() -> int:
         "diff": cmd_diff,
         "du": cmd_du,
         "report": cmd_report,
+        "diff-snapshots": cmd_diff_snapshots,
     }
 
     handler = command_map.get(args.command)
@@ -1041,7 +1170,10 @@ def main() -> int:
         print(f"Unknown command: {args.command}", file=sys.stderr)
         return 1
 
-    return handler(args)
+    try:
+        return handler(args)
+    finally:
+        _cli_log.update({"quiet": False, "verbose": 0, "debug": False})
 
 
 def snapls_main() -> int:

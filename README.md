@@ -809,6 +809,32 @@ snapback <command> --help  # Get help for specific command
 
 Shows usage information, available commands, and options.
 
+#### Global Options
+
+```bash
+snapback --config PATH <command>   # use a specific configuration file
+snapback --dry-run <command>       # show what would happen, change nothing
+snapback -v <command>              # verbose (repeatable: -vv)
+snapback -V <command>              # extra verbose
+snapback -D <command>              # debug, including rsync command lines
+snapback -q <command>              # quiet: no informational stdout, errors still shown
+snapback --version
+```
+
+`verbose` / `loglevel` in the configuration file also raise the verbosity
+(`verbose 1-2` ≈ `-v`, `verbose 3-4` ≈ `-V`, `verbose 5` ≈ `-D`, `loglevel 9` ≈ `-V`).
+`--json` is available on `configtest`, `du` and `report`.
+
+#### Compare Two Snapshots
+
+```bash
+snapback diff-snapshots hour-0 hour-1          # recursive diff of two snapshots
+snapback diff-snapshots hour-0 hour-1 src/app  # restrict to one path
+```
+
+Prints a recursive unified diff. Exits non-zero when a snapshot is missing or
+an internal directory (`.sync`, `tmp`, `_delete.*`) is passed.
+
 ### Backup Operations
 
 #### Create Hourly Snapshot

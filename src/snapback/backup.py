@@ -159,6 +159,7 @@ class BackupManager:
             link_dest=link_dest,
         )
 
+        log.debug(f"rsync command: {' '.join(cmd)}", 2)
         log.info(f"Running: {' '.join(cmd)}")
         result = run_command(
             cmd,
@@ -195,6 +196,13 @@ class BackupManager:
         names = self.config.interval_names
         is_lowest = names.index(name) == 0
 
+        log.debug(
+            f"Resolved interval {interval!r} -> {name!r} "
+            f"(retain={self.config.retain_for(name)}, "
+            f"sync_first={self.config.sync_first}, "
+            f"link_dest={self.config.link_dest})",
+            1,
+        )
         self.failures = []
 
         if is_lowest:
