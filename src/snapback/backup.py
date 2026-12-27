@@ -8,10 +8,10 @@ import subprocess
 from pathlib import Path
 from typing import List, Optional
 
-from .config import Config
+from .config import BackupPoint, Config, ExecPoint
 from .log import log
 from .snapshot import SnapshotManager
-from .utils import run_command, validate_workspace_path
+from .utils import run_command, safe_rmtree, validate_workspace_path
 
 
 class BackupManager:
@@ -181,6 +181,107 @@ class BackupManager:
                 self.snapshot_manager.cleanup_deleted()
                 log.info(f"{name} rotation completed")
 
+    # ------------------------------------------------------------------
+    # Hooks and script/exec backup points
+    # ------------------------------------------------------------------
+
+    def _run_hook_command(self, command: str, dry_run: bool, label: str) -> bool:
+        """Run a shell hook command.
+
+        Args:
+            command: Shell command to execute via ``/bin/sh -c``.
+            dry_run: If True, only log the command.
+            label: Friendly name for log messages (e.g. ``cmd_preexec``).
+
+        Returns:
+            True if the command succeeded (or was skipped in dry-run mode).
+        """
+        if dry_run:
+            log.info(f"DRY RUN: Would run {label}: {command}")
+            return True
+
+        log.info(f"Running {label}: {command}")
+        try:
+            result = subprocess.run(
+                ["/bin/sh", "-c", command], capture_output=True, text=True
+            )
+        except OSError as e:
+            log.error(f"Error running {label}: {e}")
+            return False
+
+        if result.stdout:
+            log.info(result.stdout.rstrip("\n"))
+        if result.stderr:
+            log.info(result.stderr.rstrip("\n"))
+        if result.returncode != 0:
+            log.error(
+                f"{label} failed with exit code {result.returncode}: {command}"
+            )
+            return False
+        return True
+
+    def _run_exec_point(
+        self, point: ExecPoint, slot: Path, dry_run: bool
+    ) -> str:
+        """Run a ``backup_exec`` or ``backup_script`` point.
+
+        ``backup_exec`` runs the command as-is. ``backup_script`` runs the script
+        with the working directory set to a temporary directory (the script is
+        expected to create its output there), then rsyncs that directory into
+        ``<slot>/<dest>`` and removes the temporary directory.
+
+        Returns:
+            Empty string on success, otherwise an error message.
+        """
+        if point.kind == "exec":
+            if dry_run:
+                log.info(f"DRY RUN: Would run backup_exec: {point.command}")
+                return ""
+            ok = self._run_hook_command(point.command, dry_run=False, label="backup_exec")
+            return "" if ok else f"backup_exec failed: {point.command}"
+
+        target = slot / point.dest if point.dest else slot
+        if dry_run:
+            log.info(f"DRY RUN: Would run backup_script {point.command} -> {target}")
+            return ""
+
+        tmpdir = self.base_dir / "tmp"
+        if tmpdir.exists():
+            safe_rmtree(tmpdir, self.workspace_root)
+        tmpdir.mkdir(parents=True, exist_ok=True)
+
+        log.info(f"Running backup_script: {point.command} (in {tmpdir})")
+        try:
+            try:
+                result = subprocess.run(
+                    ["/bin/sh", "-c", point.command],
+                    cwd=tmpdir,
+                    capture_output=True,
+                    text=True,
+                )
+            except OSError as e:
+                return f"backup_script could not start ({point.command}): {e}"
+
+            if result.stdout:
+                log.info(result.stdout.rstrip("\n"))
+            if result.stderr:
+                log.info(result.stderr.rstrip("\n"))
+            if result.returncode != 0:
+                return (
+                    f"backup_script failed with exit code {result.returncode}: "
+                    f"{point.command}"
+                )
+
+            target.mkdir(parents=True, exist_ok=True)
+            try:
+                self.run_rsync(source=str(tmpdir), target=target, delete=True)
+            except subprocess.CalledProcessError as e:
+                return f"backup_script rsync failed for {point.command}: {e}"
+            return ""
+        finally:
+            if tmpdir.exists():
+                safe_rmtree(tmpdir, self.workspace_root)
+
     def _run_lowest_interval(self, name: str, dry_run: bool = False) -> None:
         """Perform rotation + rsync for the most frequent interval."""
         slot_0 = self.base_dir / f"{name}-0"
@@ -189,13 +290,32 @@ class BackupManager:
         if dry_run:
             log.info(f"DRY RUN: {name} backup")
 
+        # cmd_preexec runs before rotation so a failed pre-hook changes nothing
+        if self.config.cmd_preexec:
+            if not self._run_hook_command(
+                self.config.cmd_preexec, dry_run=dry_run, label="cmd_preexec"
+            ):
+                message = f"cmd_preexec failed: {self.config.cmd_preexec}"
+                self.failures.append(message)
+                log.error(
+                    f"Error: {message}; aborting before rotation"
+                )
+                return
+
         self.snapshot_manager.rotate_interval(name, dry_run=dry_run)
 
         if dry_run:
             log.info(f"DRY RUN: Would create hard-link copy: {slot_1} -> {slot_0}")
-            for point in self.config.iter_sources():
-                target = slot_0 / point.dest if point.dest else slot_0
-                log.info(f"DRY RUN: Would rsync {point.source} to {target}")
+            for point in self.config.iter_points():
+                if isinstance(point, BackupPoint):
+                    target = slot_0 / point.dest if point.dest else slot_0
+                    log.info(f"DRY RUN: Would rsync {point.source} to {target}")
+                else:
+                    self._run_exec_point(point, slot_0, dry_run=True)
+            if self.config.cmd_postexec:
+                self._run_hook_command(
+                    self.config.cmd_postexec, dry_run=True, label="cmd_postexec"
+                )
             return
 
         # Create slot 0 as a hard-link copy of slot 1 (or empty on first run)
@@ -204,8 +324,21 @@ class BackupManager:
         else:
             slot_0.mkdir(parents=True, exist_ok=True)
 
-        # Run rsync for each backup point
-        for point in self.config.iter_sources():
+        aborted = False
+
+        # Run rsync, backup_exec and backup_script points in configured order
+        for point in self.config.iter_points():
+            if isinstance(point, ExecPoint):
+                error = self._run_exec_point(point, slot_0, dry_run=False)
+                if error:
+                    if point.is_required:
+                        log.error(f"Error: {error}; aborting backup points")
+                        self.failures.append(error)
+                        aborted = True
+                        break
+                    log.warning(f"Warning: {error}")
+                continue
+
             source_path = Path(point.source).expanduser()
             if not source_path.exists():
                 message = f"Warning: Source directory does not exist: {point.source}"
@@ -241,6 +374,16 @@ class BackupManager:
                 log.error(message)
                 self.failures.append(message)
                 continue
+
+        if not aborted and self.config.cmd_postexec:
+            if not self._run_hook_command(
+                self.config.cmd_postexec, dry_run=False, label="cmd_postexec"
+            ):
+                message = f"cmd_postexec failed: {self.config.cmd_postexec}"
+                if self.config.stop_on_postexec_error:
+                    self.failures.append(message)
+                else:
+                    log.warning(f"Warning: {message}")
 
         if self.failures:
             log.error(

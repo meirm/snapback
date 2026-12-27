@@ -59,6 +59,15 @@ RSYNC_PARAMS=''
 #logfile ./.snapshots/snapback.log
 #cmd_cp /bin/cp          # `cmd_cp none` forces the built-in Python hard-link copy
 
+# Hooks and command backup points. In project-local mode these are disabled
+# unless 'allow_local_hooks 1' is set (a cloned .snapshotrc must not execute
+# commands implicitly). They run only for the hourly/lowest interval.
+#cmd_preexec /usr/local/bin/pre-backup.sh
+#cmd_postexec /usr/local/bin/post-backup.sh
+#stop_on_postexec_error 1
+#backup_exec /usr/bin/logger "snapback backup starting" optional
+#backup_script /usr/local/bin/backup_pgsql.sh postgres/ required
+
 # Validate this file any time with: snapback configtest
 
 

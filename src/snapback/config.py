@@ -55,6 +55,30 @@ class BackupPoint:
         return args
 
 
+@dataclass
+class ExecPoint:
+    """A hook-like backup point: ``backup_exec`` or ``backup_script``.
+
+    Attributes:
+        kind: Either ``"exec"`` (run a shell command) or ``"script"`` (run a
+            script that populates a temp directory, which is then rsynced into
+            the snapshot).
+        command: Shell command (for exec) or script command (for script).
+        dest: Snapshot destination for script output; empty for exec points.
+        importance: ``"optional"`` (failure is a warning) or ``"required"``
+            (failure aborts the backup and makes the run exit non-zero).
+    """
+
+    kind: str
+    command: str
+    dest: str = ""
+    importance: str = "optional"
+
+    @property
+    def is_required(self) -> bool:
+        return self.importance == "required"
+
+
 def _default_dest_for(source: str) -> str:
     """Derive the snapshot destination path for a source directory.
 
@@ -123,6 +147,12 @@ class Config:
         logfile: Optional[str] = None,
         cmd_cp: Optional[str] = None,
         cmd_rsync: str = "rsync",
+        points: Optional[List] = None,
+        exec_points: Optional[List[ExecPoint]] = None,
+        cmd_preexec: Optional[str] = None,
+        cmd_postexec: Optional[str] = None,
+        stop_on_postexec_error: bool = False,
+        allow_local_hooks: bool = False,
     ):
         """
         Initialize configuration.
@@ -152,20 +182,45 @@ class Config:
             logfile: Optional log file path
             cmd_cp: Path to cp for ``cp -al`` (None = auto-detect, ``"none"`` = disabled)
             cmd_rsync: Path/name of the rsync binary
+            points: Ordered list of BackupPoint/ExecPoint objects (config order)
+            exec_points: ``backup_exec``/``backup_script`` points
+            cmd_preexec: Shell command run before the lowest-interval backup
+            cmd_postexec: Shell command run after the lowest-interval backup
+            stop_on_postexec_error: Treat a failing postexec command as a failure
+            allow_local_hooks: Permit hook commands in project-local mode
         """
         self.target_base = os.path.expanduser(targetbase)  # Use target_base for consistency
         self.rsync_params = rsync_params
         self.config_path = config_path
         self.is_local = is_local
 
+        exec_points = list(exec_points or [])
+        if points is not None:
+            ordered_points = list(points)
+        else:
+            ordered_points = list(sources or []) + exec_points
+
         # Sources: explicit backup points plus any plain dirs added later.
         if sources:
             self.sources = list(sources)
-            expanded_dirs = [os.path.expanduser(s.source) for s in self.sources]
         else:
-            self.sources = []
-            expanded_dirs = [os.path.expanduser(d) for d in dirs]
+            self.sources = [p for p in ordered_points if isinstance(p, BackupPoint)]
+        self.exec_points = [
+            p for p in ordered_points if isinstance(p, ExecPoint)
+        ] or exec_points
+        self.points = ordered_points
+
+        expanded_dirs = [os.path.expanduser(s.source) for s in self.sources]
+        for d in dirs:
+            expanded = os.path.expanduser(d)
+            if expanded not in expanded_dirs:
+                expanded_dirs.append(expanded)
         self.dirs = expanded_dirs
+
+        self.cmd_preexec = cmd_preexec
+        self.cmd_postexec = cmd_postexec
+        self.stop_on_postexec_error = bool(stop_on_postexec_error)
+        self.allow_local_hooks = bool(allow_local_hooks)
 
         # Intervals
         if intervals:
@@ -250,6 +305,29 @@ class Config:
                     f"Use a 'backup <source> <dest>' line to give each source a unique path."
                 )
             seen_dests[point.dest] = point.source
+
+        # backup_script destinations must not collide with backup points or each other
+        for exec_point in self.exec_points:
+            if exec_point.kind != "script":
+                continue
+            if exec_point.dest in seen_dests:
+                raise ConfigError(
+                    f"Destination collision: '{exec_point.dest}' is used by both "
+                    f"{seen_dests[exec_point.dest]} and backup_script '{exec_point.command}'"
+                )
+            seen_dests[exec_point.dest] = f"backup_script '{exec_point.command}'"
+
+        # Project-local mode: hooks execute arbitrary commands, so they must be
+        # explicitly enabled in a cloned repository's ./.snapshotrc.
+        hooks_configured = bool(
+            self.cmd_preexec or self.cmd_postexec or self.exec_points
+        )
+        if self.is_local and hooks_configured and not self.allow_local_hooks:
+            raise ConfigError(
+                "Hooks (cmd_preexec, cmd_postexec, backup_exec, backup_script) are "
+                "disabled in project-local mode because ./.snapshotrc can come from a "
+                "repository. Add 'allow_local_hooks 1' to the config to enable them."
+            )
 
         # Check for dangerous TARGETBASE in any mode (system directories)
         is_dangerous, reason = is_dangerous_targetbase(self.target_base, is_local=False)
@@ -346,14 +424,32 @@ class Config:
     # ------------------------------------------------------------------
 
     def iter_sources(self) -> List[BackupPoint]:
-        """Return all backup points, including dirs appended after loading.
+        """Return all rsync backup points, including dirs appended after loading.
 
         The legacy ``DIRS`` entries and explicit ``backup`` directives are
         merged; entries appended to ``config.dirs`` at runtime (e.g. by tests)
         are picked up as simple backup points.
         """
-        points = list(self.sources)
+        points = [
+            point for point in self.points if isinstance(point, BackupPoint)
+        ] or list(self.sources)
         known = {point.source for point in points}
+        for source in self.dirs:
+            if source not in known:
+                points.append(BackupPoint(source=source, dest=_default_dest_for(source)))
+        return points
+
+    def iter_points(self) -> List:
+        """Return all backup points in configured order (rsync, exec, script).
+
+        Runtime-appended ``config.dirs`` entries are included as rsync points.
+        """
+        points = list(self.points)
+        if not points:
+            points = self.iter_sources()
+        known = {
+            point.source for point in points if isinstance(point, BackupPoint)
+        }
         for source in self.dirs:
             if source not in known:
                 points.append(BackupPoint(source=source, dest=_default_dest_for(source)))
@@ -593,6 +689,16 @@ class Config:
             except ValueError as e:
                 raise ConfigError(f"Failed to parse DIRS: {e}")
 
+        # Build the ordered point list: DIRS entries first, then directives in
+        # the order they appear in the file (backup, backup_exec, backup_script).
+        dirs_points = [
+            BackupPoint(source=os.path.expanduser(d), dest=_default_dest_for(d))
+            for d in dirs
+        ]
+        ordered_points = dirs_points + list(parsed["points"])
+        sources = [p for p in ordered_points if isinstance(p, BackupPoint)]
+        exec_points = [p for p in ordered_points if isinstance(p, ExecPoint)]
+
         targetbase = parsed["values"].get(
             "TARGETBASE", os.path.expanduser("~/.Snapshots")
         )
@@ -624,7 +730,9 @@ class Config:
             config_path=config_path,
             is_local=is_local,
             intervals=intervals,
-            sources=backup_points,
+            sources=sources,
+            points=ordered_points,
+            exec_points=exec_points,
             global_excludes=parsed["excludes"],
             global_includes=parsed["includes"],
             exclude_files=parsed["exclude_files"],
@@ -637,6 +745,10 @@ class Config:
             logfile=settings.get("logfile"),
             cmd_cp=settings.get("cmd_cp"),
             cmd_rsync=settings.get("cmd_rsync", "rsync"),
+            cmd_preexec=settings.get("cmd_preexec"),
+            cmd_postexec=settings.get("cmd_postexec"),
+            stop_on_postexec_error=settings.get("stop_on_postexec_error", False),
+            allow_local_hooks=settings.get("allow_local_hooks", False),
         )
 
     @staticmethod
@@ -661,6 +773,7 @@ class Config:
             "values": {},
             "intervals": [],
             "backup_points": [],
+            "points": [],
             "excludes": [],
             "includes": [],
             "exclude_files": [],
@@ -751,6 +864,56 @@ class Config:
                 options = args[2:]
                 point = cls._parse_backup_point(source, dest_token, options, err)
                 parsed["backup_points"].append(point)
+                parsed["points"].append(point)
+
+            elif directive == "backup_exec":
+                if not args:
+                    err("backup_exec requires a command")
+                tokens = list(args)
+                importance = "optional"
+                if tokens[-1].lower() in ("optional", "required"):
+                    importance = tokens.pop().lower()
+                if not tokens:
+                    err("backup_exec requires a command")
+                command = " ".join(tokens)
+                parsed["points"].append(
+                    ExecPoint(kind="exec", command=command, importance=importance)
+                )
+
+            elif directive == "backup_script":
+                if len(args) < 2:
+                    err("backup_script requires: backup_script <script> <dest> [optional|required]")
+                tokens = list(args)
+                importance = "optional"
+                if tokens[-1].lower() in ("optional", "required"):
+                    importance = tokens.pop().lower()
+                if len(tokens) < 2:
+                    err("backup_script requires: backup_script <script> <dest> [optional|required]")
+                dest_raw = tokens[-1]
+                script = " ".join(tokens[:-1])
+                dest = _normalize_dest(dest_raw, script.split()[0])
+                if not dest:
+                    err("backup_script destination cannot be empty")
+                parsed["points"].append(
+                    ExecPoint(kind="script", command=script, dest=dest, importance=importance)
+                )
+
+            elif directive == "cmd_preexec":
+                if not args:
+                    err("cmd_preexec requires a command")
+                parsed["settings"]["cmd_preexec"] = " ".join(args)
+            elif directive == "cmd_postexec":
+                if not args:
+                    err("cmd_postexec requires a command")
+                parsed["settings"]["cmd_postexec"] = " ".join(args)
+            elif directive == "stop_on_postexec_error":
+                parsed["settings"]["stop_on_postexec_error"] = cls._parse_bool(
+                    args, err, "stop_on_postexec_error"
+                )
+            elif directive == "allow_local_hooks":
+                parsed["settings"]["allow_local_hooks"] = cls._parse_bool(
+                    args, err, "allow_local_hooks"
+                )
 
             elif directive == "exclude":
                 if not args:
@@ -824,6 +987,7 @@ class Config:
                 parsed["values"].update(sub["values"])
                 parsed["intervals"].extend(sub["intervals"])
                 parsed["backup_points"].extend(sub["backup_points"])
+                parsed["points"].extend(sub["points"])
                 parsed["excludes"].extend(sub["excludes"])
                 parsed["includes"].extend(sub["includes"])
                 parsed["exclude_files"].extend(sub["exclude_files"])
@@ -956,4 +1120,12 @@ RSYNC_PARAMS='--max-size=1.5m'
 #retries 3
 #retry_wait 5
 #logfile {home}/.Snapshots/snapback.log
+
+# Hooks and command backup points (run around the lowest-interval backup).
+# In project-local mode these are disabled unless 'allow_local_hooks 1' is set.
+#cmd_preexec /usr/local/bin/pre-backup.sh
+#cmd_postexec /usr/local/bin/post-backup.sh
+#stop_on_postexec_error 1
+#backup_exec /usr/bin/logger "snapback backup starting"
+#backup_script /usr/local/bin/backup_pgsql.sh postgres/
 """

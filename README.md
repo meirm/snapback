@@ -82,6 +82,12 @@ The modern Python 3.10+ implementation features comprehensive testing (274 unit 
   - Configurable rsync filters (file size, patterns, per-source excludes)
   - Non-destructive recovery options
 
+- **Hooks and Command Backup Points**
+  - `cmd_preexec` / `cmd_postexec` around the hourly backup
+  - `backup_exec` runs arbitrary commands (notifications, remote triggers)
+  - `backup_script` runs scripts that populate a temp dir, then snapshots it
+  - Optional/required severity per point; disabled in local mode unless enabled
+
 - **Operational Extras**
   - `snapback configtest` validates configuration without running a backup
   - Durable timestamped log file via `logfile`
@@ -312,7 +318,8 @@ every hour. Monitor free space on that partition and tune the retention settings
 
 **It is not a database backup.** rsync reading an open database's files can capture torn pages. Dump
 the database to a directory and let snapback snapshot that, rather than snapshotting live database
-files and calling it a backup.
+files and calling it a backup. `backup_script` automates this: the script writes a consistent dump
+into a temp directory which snapback then snapshots into `<slot>/<dest>/`.
 
 ### Scheduling
 
@@ -511,6 +518,46 @@ retain month 13
 #cmd_cp /bin/cp
 #cmd_rsync /usr/bin/rsync
 ```
+
+### Hooks and Command Backup Points
+
+snapback supports rsnapshot's hook and script backup points:
+
+```bash
+# Run once before and after the hourly backup (lowest interval).
+# A failing cmd_preexec aborts before any rotation.
+cmd_preexec /usr/local/bin/pre-backup.sh
+cmd_postexec /usr/local/bin/post-backup.sh
+stop_on_postexec_error 1          # default 0: postexec failure is a warning
+
+# Run a shell command during the backup, in config order with backup points.
+# optional (default): failure is a warning; required: failure aborts and exits 1.
+backup_exec /usr/bin/logger "snapback backup starting" optional
+backup_exec /usr/local/bin/check-disk.sh required
+
+# Run a script with cwd=<TARGETBASE>/tmp; whatever it creates there is rsynced
+# into <slot>/<dest>/ and the temp dir is removed.
+backup_script /usr/local/bin/backup_pgsql.sh postgres/ required
+```
+
+Example database dump (safe with `backup_script`):
+
+```bash
+#!/bin/sh
+# /usr/local/bin/backup_mysql.sh — runs with cwd set to a temp directory
+mysqldump --all-databases --single-transaction > all.sql
+```
+
+Notes:
+
+- Hooks run only for the most frequent interval (e.g. `snapback hourly`), not for
+  `daily`/`weekly`/`monthly` rotations, matching rsnapshot.
+- In **project-local mode** hooks are disabled by default (a cloned
+  `./.snapshotrc` must not execute commands silently). Add `allow_local_hooks 1`
+  to enable them.
+- A failed `backup_script` keeps the previous slot-0 data (hard-linked from
+  slot 1) and never writes a partial dump.
+- `--dry-run` prints the commands that would run without executing them.
 
 After changing `retain` counts or interval names, run `snapback init` again to
 create the new snapshot slots (existing slots are left untouched).
@@ -1471,7 +1518,6 @@ Be aware of these current limitations:
 - **No built-in snapshot verification**: No integrity checking or corruption detection
 - **No GUI or interactive recovery browsing**: Command-line only
 - **Single-host only**: No remote/SSH source support (local snapshots only)
-- **No backup hooks**: No `preexec`/`postexec` or `backup_script`/`backup_exec` equivalents — dump databases to a directory first, then snapshot it
 - **No bandwidth throttling UI**: rsync runs at full speed unless you pass `--bwlimit=…` via `RSYNC_PARAMS` or a backup point's `rsync_args`
 - **No email notifications**: No built-in alerts for failures or completion
 - **Tested scale**: Validated with ~100,000 files and ~100GB datasets

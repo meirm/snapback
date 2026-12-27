@@ -111,89 +111,76 @@ Before behavior changes, add helpers the later phases need.
 **Why:** rsnapshot's only way to back up databases and application state. README
 currently tells users to dump databases themselves; this closes that.
 
-### Config surface
+### Config surface (rsnapshot-compatible)
 
 ```bash
 cmd_preexec /usr/local/bin/pre-backup.sh
 cmd_postexec /usr/local/bin/post-backup.sh
 stop_on_postexec_error 1
 
-backup_exec  /usr/bin/mysqldump --all-databases > /path/inside/snapshot.sql
-backup_script /usr/local/bin/backup_pgsql.sh postgres/
+backup_exec   /usr/bin/logger "snapback backup starting" [optional|required]
+backup_script /usr/local/bin/backup_pgsql.sh postgres/ [optional|required]
 ```
 
-- `cmd_preexec <command>` — run once before the interval's rotation/rsync.
-  Executed through `/bin/sh -c`. Failure: abort the run, exit non-zero, do not
-  rotate (safer than rsnapshot, which runs it after rotation; document the
-  difference).
-- `cmd_postexec <command>` — run once after the interval completes.
-  - Exit code recorded; if non-zero and `stop_on_postexec_error 1`, exit non-zero
-    (even if the backup succeeded).
-- `backup_exec <command>` — executed per interval run; its stdout is written to
-  the destination path inside the new snapshot slot. Syntax:
-  `backup_exec <command> <dest>`, where `<dest>` is a file or directory relative
-  to the snapshot slot (e.g. `mysql/all.sql`). Equivalent to rsnapshot's
-  `backup_exec`, with the destination made explicit so the command does not have
-  to know the slot path. Implementation shells out with
-  `sh -c "<command> > <slot>/<dest>"` (parent dirs created).
-- `backup_script <script> <dest>` — runs `<script> <tmpdir>`; the script is
-  expected to populate `<tmpdir>`; snapback then rsyncs `<tmpdir>/` into
-  `<slot>/<dest>/` (hard-link aware via the normal rsync path) and removes the
-  tmpdir. This mirrors rsnapshot's `backup_script` contract.
+- `cmd_preexec <command>` — shell command run once **before** the lowest-interval
+  rotation/backup. A failure aborts the run before any slot is rotated (exit
+  non-zero). Not run for higher intervals (matches rsnapshot).
+- `cmd_postexec <command>` — shell command run once after the lowest-interval
+  backup. Failure is a warning unless `stop_on_postexec_error 1`, in which case
+  the run exits non-zero. Skipped if a required backup point aborted the run.
+- `backup_exec <command> [optional|required]` — runs the shell command during the
+  lowest-interval backup, in configured order among all backup points (same
+  contract as rsnapshot). Default `optional`: non-zero exit logs a warning and
+  does not fail the run. `required`: logs an error, stops remaining backup
+  points, and makes the run exit non-zero.
+- `backup_script <script> <dest> [optional|required]` — runs the script with cwd
+  set to a temporary directory (`<TARGETBASE>/tmp`); the script writes its
+  output there; snapback rsyncs it (`--delete`) into `<slot>/<dest>` and removes
+  the temp directory. Failure handling follows `optional`/`required` as above;
+  on failure the previous slot-0 content (hard-linked from slot 1) is preserved.
 
 ### Code changes
 
 - `src/snapback/config.py`
-  - Add `ExecPoint` / extend `BackupPoint` with `kind: "rsync" | "exec" | "script"`
-    (default `"rsync"`), `command: str`, and keep `dest`.
-  - Parse `backup_exec` and `backup_script` directives; validate `dest` with
-    `_normalize_dest`.
-  - Parse `cmd_preexec`, `cmd_postexec`, `stop_on_postexec_error`,
-    `allow_local_hooks`.
-  - Validate: hooks non-empty; local-mode gating as per cross-cutting rule 3.
-  - `iter_sources()` keeps returning rsync points for existing callers; add
-    `iter_exec_points()` and `iter_all_points()`.
+  - New `ExecPoint(kind="exec"|"script", command, dest, importance)` dataclass.
+  - `Config.points`: ordered list of `BackupPoint`/`ExecPoint` preserving config
+    order; `iter_points()` uses it (dirs appended at runtime still picked up),
+    `iter_sources()` keeps returning only rsync points for recovery/list/diff,
+    `iter_exec_points()` returns the exec/script points.
+  - Parse `backup_exec`, `backup_script`, `cmd_preexec`, `cmd_postexec`,
+    `stop_on_postexec_error`, `allow_local_hooks`.
+  - Validate dest collisions across backup and backup_script points; reject
+    hooks in local mode unless `allow_local_hooks 1`.
 - `src/snapback/backup.py`
-  - New `_run_hook(command, dry_run)` returning `CalledProcessError | None`,
-    logging stdout/stderr through `log`.
-  - `_run_lowest_interval()` order:
-    1. `cmd_preexec` (abort on failure)
-    2. rotate interval
-    3. create slot 0 (hard-link copy or empty)
-    4. rsync points
-    5. `backup_script` / `backup_exec` points
-    6. `cmd_postexec`
-    7. lazy-delete cleanup only if `failures` is empty
-  - Non-lowest intervals: `cmd_preexec`/`cmd_postexec` only (no rsync points);
-    matches rsnapshot running hooks per invocation.
-  - `--dry-run` prints the command that would run and skips execution.
-- `src/snapback/cli.py`: exit code already derived from `backup_manager.failures`;
-  ensure postexec failures set the flag when `stop_on_postexec_error` is on.
-- `README.md`, `snapshotrc.example`: document hooks, local-mode gating, ordering
-  and failure semantics.
+  - `_run_hook_command()` and `_run_exec_point()` helpers (capture stdout/stderr,
+    log through the logger, honor `--dry-run`).
+  - `_run_lowest_interval()` order: preexec → rotate → create slot 0 → ordered
+    points (rsync / exec / script) → postexec → lazy-delete cleanup only when
+    `failures` is empty. Required-point failure aborts remaining points.
+- `src/snapback/utils.py` / `recovery.py`: internal dirs (`tmp`, `.sync`,
+  `.sync.new`, `_delete.*`) are never listed as snapshots or tags.
+- `README.md`, `snapshotrc.example`, sample config.
 
 ### Tests
 
 - `tests/test_hooks.py`
-  - preexec failure aborts before rotation (slots unchanged, exit code 1).
-  - preexec/postexec execute in order and receive environment; logs captured.
-  - `backup_exec` writes stdout to `<slot>/<dest>`; second run hard-links
-    unchanged? (exec output is new content each run; verify file appears and slot
-    promotion works).
-  - `backup_script` populates tmpdir, rsyncs into dest, tmpdir removed; script
-    failure records failure and preserves lazy-deleted oldest.
-  - local mode: hooks refused unless `allow_local_hooks 1`; warning emitted.
-  - dry-run: no commands executed (shims log empty).
-- Config parsing tests in `tests/test_config_directives.py`.
+  - preexec/postexec run in order; preexec failure aborts before rotation and
+    exits 1; postexec failure is a warning unless `stop_on_postexec_error 1`.
+  - `backup_exec` runs; optional failure warns (exit 0); required failure aborts
+    remaining points and fails the run.
+  - `backup_script` populates temp dir → rsynced to `<slot>/<dest>`, temp dir
+    removed; required failure preserves previous data; optional failure warns.
+  - points run in configuration order (exec before/after rsync).
+  - dry-run executes nothing and prints DRY RUN lines.
+  - local mode: hooks refused without `allow_local_hooks 1`; allowed + run when set.
+  - destination collision between `backup` and `backup_script` rejected.
+  - internal dirs are not listed as tags.
 
 ### Acceptance
 
-- A test project can run `snapback hourly` with `backup_exec /bin/echo hello
-  out/hello.txt` and find the file in `hour-0/out/hello.txt`; after `snapback
-  daily` it is in `day-0/out/hello.txt`.
-- Failing `cmd_preexec` leaves all slots untouched.
-
----
+- A test project with `backup_script` produces files under `hour-0/<dest>/` and
+  they are promoted to `day-0/<dest>/` by `snapback daily`.
+- A failing `cmd_preexec` leaves all slots untouched and exits non-zero.
 
 ## Phase 2 — `sync_first` and `snapback sync` (1–1½ days)
 

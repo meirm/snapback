@@ -10,7 +10,7 @@ from typing import Optional
 from .config import Config
 from .log import log
 from .snapshot import SnapshotManager
-from .utils import run_command, safe_rmtree, validate_workspace_path
+from .utils import is_internal_snapshot_dir, run_command, safe_rmtree, validate_workspace_path
 
 
 class RecoveryManager:
@@ -286,7 +286,7 @@ class RecoveryManager:
 
         tags = []
         for item in self.base_dir.iterdir():
-            if not item.is_dir() or item.name.startswith("_delete."):
+            if not item.is_dir() or is_internal_snapshot_dir(item.name):
                 continue
             if not self.config.is_interval_snapshot(item.name):
                 tags.append(item.name)
@@ -313,6 +313,8 @@ class RecoveryManager:
             raise ValueError(
                 f"Cannot delete standard snapshot: {tag_name}. Use rotation commands instead."
             )
+        if is_internal_snapshot_dir(tag_name):
+            raise ValueError(f"Cannot delete internal directory: {tag_name}")
 
         if dry_run:
             log.info(f"DRY RUN: Would delete tag {tag_name}")

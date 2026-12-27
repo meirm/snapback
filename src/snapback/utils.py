@@ -14,6 +14,14 @@ from typing import Optional
 
 from .log import log
 
+# Directories inside TARGETBASE that are not snapshots or tags.
+INTERNAL_DIRS = {"tmp", ".sync", ".sync.new"}
+
+
+def is_internal_snapshot_dir(name: str) -> bool:
+    """Return True for snapback-internal directories under TARGETBASE."""
+    return name.startswith("_delete.") or name in INTERNAL_DIRS
+
 
 def run_command(
     cmd: list[str],
@@ -160,7 +168,7 @@ def find_file_in_snapshots(
 
     # Get all snapshots (including tagged ones), skipping deferred deletes
     for snapshot_dir in base_dir.iterdir():
-        if not snapshot_dir.is_dir() or snapshot_dir.name.startswith("_delete."):
+        if not snapshot_dir.is_dir() or is_internal_snapshot_dir(snapshot_dir.name):
             continue
 
         # Search in each backup point's destination within the snapshot
