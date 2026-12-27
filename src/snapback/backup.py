@@ -47,6 +47,7 @@ class BackupManager:
         delete: bool = False,
         ignore_existing: bool = False,
         extra_args: Optional[list[str]] = None,
+        link_dest: Optional[Path] = None,
     ) -> list[str]:
         """Build the rsync command line for a backup.
 
@@ -57,6 +58,8 @@ class BackupManager:
             delete: Add --delete
             ignore_existing: Add --ignore-existing
             extra_args: Additional rsync arguments (e.g. per-source excludes)
+            link_dest: Optional previous snapshot tree to hard-link unchanged
+                files from (adds ``--link-dest=<path>``).
 
         Returns:
             Argument list ready for subprocess.
@@ -85,6 +88,8 @@ class BackupManager:
             cmd.append("--delete")
         if ignore_existing:
             cmd.append("--ignore-existing")
+        if link_dest is not None:
+            cmd.append(f"--link-dest={link_dest}")
 
         # In project-local mode, add gitignore filtering and default exclusions.
         # The exclusion set follows the configured snapshot directory, so pointing
@@ -119,6 +124,7 @@ class BackupManager:
         delete: bool = False,
         ignore_existing: bool = False,
         extra_args: Optional[list[str]] = None,
+        link_dest: Optional[Path] = None,
     ) -> subprocess.CompletedProcess:
         """Run rsync to backup a directory, retrying on failure.
 
@@ -129,6 +135,7 @@ class BackupManager:
             delete: If True, delete files in target that don't exist in source
             ignore_existing: If True, skip files that already exist in target
             extra_args: Additional rsync arguments (per-source excludes etc.)
+            link_dest: Optional previous snapshot tree for --link-dest
 
         Returns:
             CompletedProcess object from subprocess.run
@@ -149,6 +156,7 @@ class BackupManager:
             delete=delete,
             ignore_existing=ignore_existing,
             extra_args=extra_args,
+            link_dest=link_dest,
         )
 
         log.info(f"Running: {' '.join(cmd)}")
@@ -237,7 +245,11 @@ class BackupManager:
         return True
 
     def _run_exec_point(
-        self, point: ExecPoint, slot: Path, dry_run: bool
+        self,
+        point: ExecPoint,
+        slot: Path,
+        dry_run: bool,
+        link_dest: Optional[Path] = None,
     ) -> str:
         """Run a ``backup_exec`` or ``backup_script`` point.
 
@@ -290,7 +302,12 @@ class BackupManager:
 
             target.mkdir(parents=True, exist_ok=True)
             try:
-                self.run_rsync(source=str(tmpdir), target=target, delete=True)
+                self.run_rsync(
+                    source=str(tmpdir),
+                    target=target,
+                    delete=True,
+                    link_dest=link_dest,
+                )
             except subprocess.CalledProcessError as e:
                 return f"backup_script rsync failed for {point.command}: {e}"
             return ""
@@ -349,24 +366,50 @@ class BackupManager:
             else:
                 log.warning(f"Warning: {message}")
 
-    def _run_points(self, points: list, target_dir: Path, dry_run: bool) -> bool:
+    def _run_points(
+        self,
+        points: list,
+        target_dir: Path,
+        dry_run: bool,
+        link_base: Optional[Path] = None,
+    ) -> bool:
         """Run backup points into ``target_dir``.
+
+        Args:
+            points: BackupPoint/ExecPoint list in configured order.
+            target_dir: Snapshot slot (or .sync) receiving the data.
+            dry_run: Only log what would run.
+            link_base: Optional previous tree used for ``--link-dest`` per point.
 
         Returns:
             True if a required point failed and remaining points were aborted.
         """
+        if link_base is not None and not link_base.is_dir():
+            link_base = None
+
+        def link_dest_for(point) -> Optional[Path]:
+            if link_base is None:
+                return None
+            dest = point.dest if hasattr(point, "dest") else ""
+            candidate = link_base / dest if dest else link_base
+            return candidate if candidate.is_dir() else None
+
         if dry_run:
             for point in points:
                 if isinstance(point, BackupPoint):
                     target = target_dir / point.dest if point.dest else target_dir
-                    log.info(f"DRY RUN: Would rsync {point.source} to {target}")
+                    ld = link_dest_for(point)
+                    suffix = f" (--link-dest={ld})" if ld else ""
+                    log.info(f"DRY RUN: Would rsync {point.source} to {target}{suffix}")
                 else:
                     self._run_exec_point(point, target_dir, dry_run=True)
             return False
 
         for point in points:
             if isinstance(point, ExecPoint):
-                error = self._run_exec_point(point, target_dir, dry_run=False)
+                error = self._run_exec_point(
+                    point, target_dir, dry_run=False, link_dest=link_dest_for(point)
+                )
                 if error:
                     if point.is_required:
                         log.error(f"Error: {error}; aborting backup points")
@@ -408,6 +451,7 @@ class BackupManager:
                     dry_run=False,
                     delete=True,  # Delete files in target that don't exist in source
                     extra_args=point.rsync_filter_args(),
+                    link_dest=link_dest_for(point),
                 )
             except (subprocess.CalledProcessError, OSError) as e:
                 message = f"Error backing up {point.source}: {e}"
@@ -480,23 +524,64 @@ class BackupManager:
                 )
             return
 
-        # Seed .sync from the current snapshot so unchanged files stay hard-linked
-        if not sync_dir.exists():
-            source_snapshot = self.base_dir / f"{self.config.lowest_interval}-0"
-            if source_snapshot.is_dir() and any(source_snapshot.iterdir()):
-                log.info(f"Seeding {sync_dir} from {source_snapshot}")
-                self.snapshot_manager.create_hard_link_copy(source_snapshot, sync_dir)
-            else:
-                sync_dir.mkdir(parents=True, exist_ok=True)
+        if self.config.link_dest:
+            self._sync_with_link_dest(points, sync_dir)
+        else:
+            # Seed .sync from the current snapshot so unchanged files stay hard-linked
+            if not sync_dir.exists():
+                source_snapshot = self.base_dir / f"{self.config.lowest_interval}-0"
+                if source_snapshot.is_dir() and any(source_snapshot.iterdir()):
+                    log.info(f"Seeding {sync_dir} from {source_snapshot}")
+                    self.snapshot_manager.create_hard_link_copy(
+                        source_snapshot, sync_dir
+                    )
+                else:
+                    sync_dir.mkdir(parents=True, exist_ok=True)
 
-        aborted = self._run_points(points, sync_dir, dry_run=False)
-        if not aborted:
-            self._run_postexec()
+            aborted = self._run_points(points, sync_dir, dry_run=False)
+            if not aborted:
+                self._run_postexec()
 
         if self.failures:
             log.error(f"sync completed with {len(self.failures)} error(s)")
         else:
             log.info(f"sync completed to {sync_dir}")
+
+    def _sync_with_link_dest(self, points: list, sync_dir: Path) -> None:
+        """Sync into a staging dir using rsync --link-dest, then swap it in."""
+        staging = self.base_dir / ".sync.new"
+        if staging.exists():
+            safe_rmtree(staging, self.workspace_root)
+
+        link_base = None
+        if sync_dir.is_dir():
+            link_base = sync_dir
+        else:
+            source_snapshot = self.base_dir / f"{self.config.lowest_interval}-0"
+            if source_snapshot.is_dir():
+                link_base = source_snapshot
+
+        staging.mkdir(parents=True, exist_ok=True)
+        aborted = self._run_points(
+            points, staging, dry_run=False, link_base=link_base
+        )
+        if not aborted:
+            self._run_postexec()
+
+        if self.failures:
+            # Keep the previous .sync intact, discard the partial staging dir
+            if staging.exists():
+                safe_rmtree(staging, self.workspace_root)
+            return
+
+        old = self.base_dir / ".sync.old"
+        if old.exists():
+            safe_rmtree(old, self.workspace_root)
+        if sync_dir.exists():
+            sync_dir.rename(old)
+        staging.rename(sync_dir)
+        if old.exists():
+            safe_rmtree(old, self.workspace_root)
 
     def _run_lowest_interval(self, name: str, dry_run: bool = False) -> None:
         """Perform rotation + rsync for the most frequent interval."""
@@ -517,21 +602,37 @@ class BackupManager:
         self.snapshot_manager.rotate_interval(name, dry_run=dry_run)
 
         if dry_run:
-            log.info(f"DRY RUN: Would create hard-link copy: {slot_1} -> {slot_0}")
-            self._run_points(self.config.iter_points(), slot_0, dry_run=True)
+            if self.config.link_dest:
+                log.info(
+                    f"DRY RUN: Would create {slot_0} and rsync with "
+                    f"--link-dest={slot_1}"
+                )
+            else:
+                log.info(f"DRY RUN: Would create hard-link copy: {slot_1} -> {slot_0}")
+            link_base = slot_1 if self.config.link_dest and slot_1.is_dir() else None
+            self._run_points(
+                self.config.iter_points(), slot_0, dry_run=True, link_base=link_base
+            )
             if self.config.cmd_postexec:
                 self._run_hook_command(
                     self.config.cmd_postexec, dry_run=True, label="cmd_postexec"
                 )
             return
 
-        # Create slot 0 as a hard-link copy of slot 1 (or empty on first run)
-        if slot_1.exists():
+        # Create slot 0: with link_dest rsync builds it; otherwise hard-link copy
+        link_base = None
+        if self.config.link_dest:
+            slot_0.mkdir(parents=True, exist_ok=True)
+            if slot_1.is_dir():
+                link_base = slot_1
+        elif slot_1.exists():
             self.snapshot_manager.create_hard_link_copy(slot_1, slot_0)
         else:
             slot_0.mkdir(parents=True, exist_ok=True)
 
-        aborted = self._run_points(self.config.iter_points(), slot_0, dry_run=False)
+        aborted = self._run_points(
+            self.config.iter_points(), slot_0, dry_run=False, link_base=link_base
+        )
         if not aborted:
             self._run_postexec()
 

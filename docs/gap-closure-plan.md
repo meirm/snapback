@@ -432,9 +432,12 @@ link_dest 1
     `--link-dest=<absolute path to <name>-1>` to rsync for each point.
   - If `<name>-1` missing (first run): plain rsync.
   - Skip `create_hard_link_copy` entirely.
-- With `sync_first 1`: `sync` uses `--link-dest=<base>/.sync` when previous
-  `.sync` exists (write into `.sync.new`, swap atomically) — keeps Phase 2
-  inode sharing.
+- With `sync_first 1`: `sync` writes into `.sync.new` using
+  `--link-dest=<base>/.sync` (or the lowest slot 0 when `.sync` is absent) and
+  swaps `.sync.new` into `.sync` only on success; a failed sync keeps the
+  previous `.sync` and discards `.sync.new`.
+- `.sync.new` / `.sync.old` are internal dirs (hidden from listings/tags, swept
+  by stale cleanup on the next successful run).
 - Document rsnapshot's caveat: if a source is unavailable, a plain full re-sync
   is needed next time; hard-link preservation relies on the previous slot being
   intact.

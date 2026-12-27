@@ -653,6 +653,13 @@ def cmd_configtest(args: argparse.Namespace) -> int:
         print(f"Error: ssh binary not found: {config.cmd_ssh}", file=sys.stderr)
         return 1
 
+    if config.link_dest and config.cmd_cp is not None:
+        print(
+            "Warning: link_dest 1 is set; cmd_cp is ignored for lowest-interval "
+            "snapshots (rsync --link-dest builds them)",
+            file=sys.stderr,
+        )
+
     for point in config.iter_sources():
         source = Path(point.source).expanduser()
         if not source.exists():

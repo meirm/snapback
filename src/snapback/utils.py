@@ -15,7 +15,7 @@ from typing import Optional
 from .log import log
 
 # Directories inside TARGETBASE that are not snapshots or tags.
-INTERNAL_DIRS = {"tmp", ".sync", ".sync.new"}
+INTERNAL_DIRS = {"tmp", ".sync", ".sync.new", ".sync.old"}
 
 
 def is_internal_snapshot_dir(name: str) -> bool:

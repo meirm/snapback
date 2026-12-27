@@ -339,7 +339,9 @@ class SnapshotManager:
         if not self.base_dir.exists():
             return removed
         for item in self.base_dir.iterdir():
-            if item.is_dir() and item.name.startswith("_delete."):
+            if item.is_dir() and (
+                item.name.startswith("_delete.") or item.name in (".sync.new", ".sync.old")
+            ):
                 removed.append(item)
                 if dry_run:
                     log.info(f"DRY RUN: Would delete stale deferred snapshot {item}")

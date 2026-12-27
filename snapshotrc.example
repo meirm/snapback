@@ -59,6 +59,10 @@ RSYNC_PARAMS=''
 #logfile ./.snapshots/snapback.log
 #cmd_cp /bin/cp          # `cmd_cp none` forces the built-in Python hard-link copy
 
+# Use rsync --link-dest instead of cp -al for the lowest interval / .sync
+# staging. cmd_cp is then ignored for lowest-interval snapshots.
+#link_dest 1
+
 # Hooks and command backup points. In project-local mode these are disabled
 # unless 'allow_local_hooks 1' is set (a cloned .snapshotrc must not execute
 # commands implicitly). They run only for the hourly/lowest interval.

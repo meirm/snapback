@@ -531,6 +531,10 @@ retain month 13
 # built-in Python implementation)
 #cmd_cp /bin/cp
 #cmd_rsync /usr/bin/rsync
+
+# Use rsync --link-dest instead of a hard-link copy (cp -al) for the lowest
+# interval / .sync staging (rsync builds the snapshot tree directly)
+#link_dest 1
 ```
 
 ### Hooks and Command Backup Points
@@ -572,6 +576,29 @@ Notes:
 - A failed `backup_script` keeps the previous slot-0 data (hard-linked from
   slot 1) and never writes a partial dump.
 - `--dry-run` prints the commands that would run without executing them.
+
+### `link_dest` (rsync-native hard links)
+
+```bash
+link_dest 1
+```
+
+With `link_dest 1`, snapback does not copy the previous slot with `cp -al`.
+Instead slot 0 is created empty and every rsync runs with
+`--link-dest=<previous slot>/<dest>`, so rsync itself hard-links unchanged files
+and writes only new content. With `sync_first 1`, `snapback sync` stages into
+`.sync.new` using `--link-dest` and swaps it into `.sync` only after a fully
+successful sync.
+
+Tradeoffs:
+
+- `cmd_cp` is ignored for lowest-interval snapshots (`configtest` warns when
+  both are set).
+- Like rsnapshot, if a source is unavailable when a snapshot is built, the new
+  slot will not contain that point and the next run must copy it again (the
+  previous slot is still retained until rotation drops it).
+- Unchanged files still share inodes between consecutive snapshots; verify with
+  `ls -li hour-0/... hour-1/...`.
 
 ### Migrating from rsnapshot
 
