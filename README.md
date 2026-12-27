@@ -88,6 +88,10 @@ The modern Python 3.10+ implementation features comprehensive testing (274 unit 
   - `backup_script` runs scripts that populate a temp dir, then snapshots it
   - Optional/required severity per point; disabled in local mode unless enabled
 
+- **Decoupled Sync (`sync_first`)**
+  - `snapback sync [dest]` fills a staging `.sync` directory
+  - `snapback hourly` then only rotates and promotes `.sync` → hour-0
+
 - **Operational Extras**
   - `snapback configtest` validates configuration without running a backup
   - Durable timestamped log file via `logfile`
@@ -559,6 +563,37 @@ Notes:
   slot 1) and never writes a partial dump.
 - `--dry-run` prints the commands that would run without executing them.
 
+### Decoupled Sync (`sync_first`)
+
+With `sync_first 1`, rsync no longer runs at the rotation moment. Instead:
+
+```bash
+sync_first 1
+```
+
+```bash
+# 1. Copy current data into <TARGETBASE>/.sync (runs preexec/postexec/hooks)
+snapback sync            # or: snapback sync host/etc   (one backup point)
+
+# 2. Rotate and promote .sync to hour-0 (fast, no rsync; still atomic rename)
+snapback hourly
+```
+
+Behaviour:
+
+- `snapback sync` requires `sync_first 1`. The first sync after a rotation seeds
+  `.sync` from the current `hour-0` with hard links, so unchanged files keep
+  their inodes; later syncs rsync into `.sync` in place.
+- `snapback hourly` (the lowest configured interval) refuses to run when `.sync`
+  does not exist — run `snapback sync` first. It rotates the slots and renames
+  `.sync` to `hour-0`, then the next `sync` re-seeds inode sharing.
+- `cmd_preexec`, `cmd_postexec`, `backup_exec` and `backup_script` run during
+  `snapback sync`, not during `snapback hourly`.
+- A failed rsync leaves `.sync` with the previous content for the affected
+  point and exits non-zero; `hourly` still promotes what was synced last.
+- `.sync` is an internal directory: it is ignored by `list`, `du`, `snapls` and
+  `recover`/`undel` reject it as a snapshot name.
+
 After changing `retain` counts or interval names, run `snapback init` again to
 create the new snapshot slots (existing slots are left untouched).
 
@@ -677,6 +712,18 @@ snapback monthly
 ```
 
 Rotates the monthly interval (retires month-12, shifts month slots) and moves week-4 to month-0. Run on the 1st of each month (e.g., 01:00).
+
+#### Sync Without Rotating (`sync_first`)
+
+```bash
+snapback sync
+snapback sync host/etc
+snapback --dry-run sync
+```
+
+Copies every backup point (or only the given destination) into
+`<TARGETBASE>/.sync`. Requires `sync_first 1` in the configuration. See
+[Decoupled Sync](#decoupled-sync-sync_first).
 
 #### Rotate Any Configured Interval
 
@@ -1188,6 +1235,7 @@ The Python implementation consists of nine core modules in `src/snapback/`:
 The test suite includes 274 comprehensive unit tests covering:
 
 - Configuration loading, directives, validation and `configtest`
+- `sync_first` staging, promotion and failure handling
 - Backup operations, retries, filters and destination mapping
 - Generic interval rotation, promotion order and lazy deletes
 - Lockfile acquisition, stale detection and CLI integration

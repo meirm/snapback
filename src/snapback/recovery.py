@@ -61,6 +61,9 @@ class RecoveryManager:
             FileNotFoundError: If the snapshot doesn't exist
             RuntimeError: If rsync fails part-way through the restore
         """
+        if is_internal_snapshot_dir(snapshot_name):
+            raise ValueError(f"Not a snapshot: {snapshot_name}")
+
         snapshot_path = self.snapshot_manager.get_snapshot_path(snapshot_name)
 
         if not snapshot_path.exists():
@@ -131,6 +134,9 @@ class RecoveryManager:
         Raises:
             FileNotFoundError: If the snapshot doesn't exist
         """
+        if is_internal_snapshot_dir(snapshot_name):
+            raise ValueError(f"Not a snapshot: {snapshot_name}")
+
         snapshot_path = self.snapshot_manager.get_snapshot_path(snapshot_name)
 
         if not snapshot_path.exists():
@@ -195,6 +201,9 @@ class RecoveryManager:
             FileNotFoundError: If the snapshot doesn't exist
             FileExistsError: If the tag name already exists
         """
+        if is_internal_snapshot_dir(snapshot_name):
+            raise ValueError(f"Not a snapshot: {snapshot_name}")
+
         snapshot_path = self.snapshot_manager.get_snapshot_path(snapshot_name)
         tag_path = self.base_dir / tag_name
 

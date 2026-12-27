@@ -220,8 +220,14 @@ snapback --dry-run sync
   3. Move `.sync` → `<name>-0` (rename; atomic on same filesystem).
   4. Recreate empty `.sync`.
   5. Lazy-delete cleanup on success only.
-- `snapback init` creates `.sync` when `sync_first 1`.
-- `du`, `list`, `recover` must ignore `.sync` (treat like `_delete.*`).
+- `snapback sync` creates `.sync`; when `.sync` is missing but the lowest slot 0
+  exists, it is seeded from that snapshot with hard links so unchanged files keep
+  their inodes (matching rsnapshot).
+- `sync` runs `cmd_preexec` / `cmd_postexec` and the backup points; the lowest
+  interval command then only rotates and moves `.sync` → slot 0 (no hooks, no
+  rsync). A `dest` argument restricts syncing to one backup point.
+- `du`, `list`, `recover`, `undel`, `tag` ignore/reject `.sync` and other
+  internal dirs (like `_delete.*`).
 
 ### Code changes
 

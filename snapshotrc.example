@@ -68,6 +68,10 @@ RSYNC_PARAMS=''
 #backup_exec /usr/bin/logger "snapback backup starting" optional
 #backup_script /usr/local/bin/backup_pgsql.sh postgres/ required
 
+# Decouple rsync from rotation: `snapback sync` fills <TARGETBASE>/.sync and
+# `snapback hourly` only rotates + promotes .sync to hour-0.
+#sync_first 1
+
 # Validate this file any time with: snapback configtest
 
 

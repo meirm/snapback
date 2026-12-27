@@ -282,60 +282,80 @@ class BackupManager:
             if tmpdir.exists():
                 safe_rmtree(tmpdir, self.workspace_root)
 
-    def _run_lowest_interval(self, name: str, dry_run: bool = False) -> None:
-        """Perform rotation + rsync for the most frequent interval."""
-        slot_0 = self.base_dir / f"{name}-0"
-        slot_1 = self.base_dir / f"{name}-1"
+    def _select_points(self, only_dest: Optional[str] = None) -> list:
+        """Select backup points, optionally restricted to one destination.
 
-        if dry_run:
-            log.info(f"DRY RUN: {name} backup")
+        ``backup_exec`` points have no destination and are only included when no
+        destination filter is given.
+        """
+        points = self.config.iter_points()
+        if only_dest is None:
+            return points
 
-        # cmd_preexec runs before rotation so a failed pre-hook changes nothing
-        if self.config.cmd_preexec:
-            if not self._run_hook_command(
-                self.config.cmd_preexec, dry_run=dry_run, label="cmd_preexec"
-            ):
-                message = f"cmd_preexec failed: {self.config.cmd_preexec}"
+        wanted = str(only_dest).strip("/")
+        selected = []
+        for point in points:
+            if isinstance(point, BackupPoint):
+                dest = point.dest
+            elif point.kind == "script":
+                dest = point.dest
+            else:
+                continue
+            if dest.strip("/") == wanted:
+                selected.append(point)
+        if not selected:
+            raise ValueError(f'No matches found for destination "{only_dest}"')
+        return selected
+
+    def _run_preexec(self, dry_run: bool) -> bool:
+        """Run cmd_preexec if configured. Returns False when it fails."""
+        if not self.config.cmd_preexec:
+            return True
+        if self._run_hook_command(
+            self.config.cmd_preexec, dry_run=dry_run, label="cmd_preexec"
+        ):
+            return True
+        message = f"cmd_preexec failed: {self.config.cmd_preexec}"
+        self.failures.append(message)
+        log.error(f"Error: {message}")
+        return False
+
+    def _run_postexec(self) -> None:
+        """Run cmd_postexec if configured, applying stop_on_postexec_error."""
+        if not self.config.cmd_postexec:
+            return
+        if not self._run_hook_command(
+            self.config.cmd_postexec, dry_run=False, label="cmd_postexec"
+        ):
+            message = f"cmd_postexec failed: {self.config.cmd_postexec}"
+            if self.config.stop_on_postexec_error:
                 self.failures.append(message)
-                log.error(
-                    f"Error: {message}; aborting before rotation"
-                )
-                return
+            else:
+                log.warning(f"Warning: {message}")
 
-        self.snapshot_manager.rotate_interval(name, dry_run=dry_run)
+    def _run_points(self, points: list, target_dir: Path, dry_run: bool) -> bool:
+        """Run backup points into ``target_dir``.
 
+        Returns:
+            True if a required point failed and remaining points were aborted.
+        """
         if dry_run:
-            log.info(f"DRY RUN: Would create hard-link copy: {slot_1} -> {slot_0}")
-            for point in self.config.iter_points():
+            for point in points:
                 if isinstance(point, BackupPoint):
-                    target = slot_0 / point.dest if point.dest else slot_0
+                    target = target_dir / point.dest if point.dest else target_dir
                     log.info(f"DRY RUN: Would rsync {point.source} to {target}")
                 else:
-                    self._run_exec_point(point, slot_0, dry_run=True)
-            if self.config.cmd_postexec:
-                self._run_hook_command(
-                    self.config.cmd_postexec, dry_run=True, label="cmd_postexec"
-                )
-            return
+                    self._run_exec_point(point, target_dir, dry_run=True)
+            return False
 
-        # Create slot 0 as a hard-link copy of slot 1 (or empty on first run)
-        if slot_1.exists():
-            self.snapshot_manager.create_hard_link_copy(slot_1, slot_0)
-        else:
-            slot_0.mkdir(parents=True, exist_ok=True)
-
-        aborted = False
-
-        # Run rsync, backup_exec and backup_script points in configured order
-        for point in self.config.iter_points():
+        for point in points:
             if isinstance(point, ExecPoint):
-                error = self._run_exec_point(point, slot_0, dry_run=False)
+                error = self._run_exec_point(point, target_dir, dry_run=False)
                 if error:
                     if point.is_required:
                         log.error(f"Error: {error}; aborting backup points")
                         self.failures.append(error)
-                        aborted = True
-                        break
+                        return True
                     log.warning(f"Warning: {error}")
                 continue
 
@@ -358,7 +378,7 @@ class BackupManager:
                     self.failures.append(str(e))
                     continue
 
-            target_subdir = slot_0 / point.dest if point.dest else slot_0
+            target_subdir = target_dir / point.dest if point.dest else target_dir
             target_subdir.mkdir(parents=True, exist_ok=True)
 
             try:
@@ -369,21 +389,131 @@ class BackupManager:
                     delete=True,  # Delete files in target that don't exist in source
                     extra_args=point.rsync_filter_args(),
                 )
-            except subprocess.CalledProcessError as e:
+            except (subprocess.CalledProcessError, OSError) as e:
                 message = f"Error backing up {point.source}: {e}"
                 log.error(message)
                 self.failures.append(message)
                 continue
+        return False
 
-        if not aborted and self.config.cmd_postexec:
-            if not self._run_hook_command(
-                self.config.cmd_postexec, dry_run=False, label="cmd_postexec"
-            ):
-                message = f"cmd_postexec failed: {self.config.cmd_postexec}"
-                if self.config.stop_on_postexec_error:
-                    self.failures.append(message)
-                else:
-                    log.warning(f"Warning: {message}")
+    def _promote_sync_interval(self, name: str, dry_run: bool = False) -> None:
+        """Rotate the lowest interval and promote ``.sync`` into slot 0."""
+        sync_dir = self.base_dir / ".sync"
+        slot_0 = self.base_dir / f"{name}-0"
+
+        if not sync_dir.is_dir():
+            message = (
+                "sync_first is enabled but the .sync directory does not exist. "
+                "Run 'snapback sync' first."
+            )
+            log.error(f"Error: {message}")
+            self.failures.append(message)
+            return
+
+        if dry_run:
+            log.info(f"DRY RUN: {name} rotation with sync_first")
+            self.snapshot_manager.rotate_interval(name, dry_run=True)
+            log.info(f"DRY RUN: Would move {sync_dir} -> {slot_0}")
+            return
+
+        self.snapshot_manager.rotate_interval(name)
+        if slot_0.exists():
+            # Slot 0 should have been shifted to slot 1 (or retired). Whatever is
+            # left is empty placeholders; clear it so .sync can be moved in.
+            safe_rmtree(slot_0, self.workspace_root)
+        sync_dir.rename(slot_0)
+
+        if self.failures:
+            self.snapshot_manager.pending_deletes.clear()
+            log.error(
+                f"{name} promotion completed with {len(self.failures)} error(s)"
+            )
+        else:
+            self.snapshot_manager.cleanup_deleted()
+            self.snapshot_manager.cleanup_stale_deletes()
+            log.info(f"{name} backup completed to {slot_0} (from .sync)")
+
+    def sync(self, only_dest: Optional[str] = None, dry_run: bool = False) -> None:
+        """Sync backup points into ``<TARGETBASE>/.sync`` without rotating.
+
+        Requires ``sync_first 1``. The lowest interval command then only rotates
+        and promotes ``.sync`` into slot 0.
+        """
+        if not self.config.sync_first:
+            raise ValueError("'sync_first' must be enabled for 'sync' to work")
+
+        self.failures = []
+        points = self._select_points(only_dest)
+        sync_dir = self.base_dir / ".sync"
+
+        if dry_run:
+            log.info(f"DRY RUN: Would sync backup points into {sync_dir}")
+
+        if not self._run_preexec(dry_run):
+            return
+
+        if dry_run:
+            self._run_points(points, sync_dir, dry_run=True)
+            if self.config.cmd_postexec:
+                self._run_hook_command(
+                    self.config.cmd_postexec, dry_run=True, label="cmd_postexec"
+                )
+            return
+
+        # Seed .sync from the current snapshot so unchanged files stay hard-linked
+        if not sync_dir.exists():
+            source_snapshot = self.base_dir / f"{self.config.lowest_interval}-0"
+            if source_snapshot.is_dir() and any(source_snapshot.iterdir()):
+                log.info(f"Seeding {sync_dir} from {source_snapshot}")
+                self.snapshot_manager.create_hard_link_copy(source_snapshot, sync_dir)
+            else:
+                sync_dir.mkdir(parents=True, exist_ok=True)
+
+        aborted = self._run_points(points, sync_dir, dry_run=False)
+        if not aborted:
+            self._run_postexec()
+
+        if self.failures:
+            log.error(f"sync completed with {len(self.failures)} error(s)")
+        else:
+            log.info(f"sync completed to {sync_dir}")
+
+    def _run_lowest_interval(self, name: str, dry_run: bool = False) -> None:
+        """Perform rotation + rsync for the most frequent interval."""
+        if self.config.sync_first:
+            self._promote_sync_interval(name, dry_run=dry_run)
+            return
+
+        slot_0 = self.base_dir / f"{name}-0"
+        slot_1 = self.base_dir / f"{name}-1"
+
+        if dry_run:
+            log.info(f"DRY RUN: {name} backup")
+
+        # cmd_preexec runs before rotation so a failed pre-hook changes nothing
+        if not self._run_preexec(dry_run):
+            return
+
+        self.snapshot_manager.rotate_interval(name, dry_run=dry_run)
+
+        if dry_run:
+            log.info(f"DRY RUN: Would create hard-link copy: {slot_1} -> {slot_0}")
+            self._run_points(self.config.iter_points(), slot_0, dry_run=True)
+            if self.config.cmd_postexec:
+                self._run_hook_command(
+                    self.config.cmd_postexec, dry_run=True, label="cmd_postexec"
+                )
+            return
+
+        # Create slot 0 as a hard-link copy of slot 1 (or empty on first run)
+        if slot_1.exists():
+            self.snapshot_manager.create_hard_link_copy(slot_1, slot_0)
+        else:
+            slot_0.mkdir(parents=True, exist_ok=True)
+
+        aborted = self._run_points(self.config.iter_points(), slot_0, dry_run=False)
+        if not aborted:
+            self._run_postexec()
 
         if self.failures:
             log.error(

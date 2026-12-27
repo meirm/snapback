@@ -153,6 +153,7 @@ class Config:
         cmd_postexec: Optional[str] = None,
         stop_on_postexec_error: bool = False,
         allow_local_hooks: bool = False,
+        sync_first: bool = False,
     ):
         """
         Initialize configuration.
@@ -188,6 +189,7 @@ class Config:
             cmd_postexec: Shell command run after the lowest-interval backup
             stop_on_postexec_error: Treat a failing postexec command as a failure
             allow_local_hooks: Permit hook commands in project-local mode
+            sync_first: Sync into <TARGETBASE>/.sync; intervals only rotate
         """
         self.target_base = os.path.expanduser(targetbase)  # Use target_base for consistency
         self.rsync_params = rsync_params
@@ -221,6 +223,7 @@ class Config:
         self.cmd_postexec = cmd_postexec
         self.stop_on_postexec_error = bool(stop_on_postexec_error)
         self.allow_local_hooks = bool(allow_local_hooks)
+        self.sync_first = bool(sync_first)
 
         # Intervals
         if intervals:
@@ -749,6 +752,7 @@ class Config:
             cmd_postexec=settings.get("cmd_postexec"),
             stop_on_postexec_error=settings.get("stop_on_postexec_error", False),
             allow_local_hooks=settings.get("allow_local_hooks", False),
+            sync_first=settings.get("sync_first", False),
         )
 
     @staticmethod
@@ -939,6 +943,10 @@ class Config:
                 parsed["settings"]["use_lazy_deletes"] = cls._parse_bool(
                     args, err, "use_lazy_deletes"
                 )
+            elif directive == "sync_first":
+                parsed["settings"]["sync_first"] = cls._parse_bool(
+                    args, err, "sync_first"
+                )
             elif directive == "stop_on_stale_lockfile":
                 parsed["settings"]["stop_on_stale_lockfile"] = cls._parse_bool(
                     args, err, "stop_on_stale_lockfile"
@@ -1128,4 +1136,8 @@ RSYNC_PARAMS='--max-size=1.5m'
 #stop_on_postexec_error 1
 #backup_exec /usr/bin/logger "snapback backup starting"
 #backup_script /usr/local/bin/backup_pgsql.sh postgres/
+
+# Decouple rsync from rotation: `snapback sync` fills <TARGETBASE>/.sync,
+# `snapback hourly` only rotates and promotes .sync to hour-0.
+#sync_first 1
 """

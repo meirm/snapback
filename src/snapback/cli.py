@@ -129,6 +129,17 @@ def create_parser() -> argparse.ArgumentParser:
         help="Interval name as configured with 'retain <name> <count>'",
     )
 
+    # sync command
+    parser_sync = subparsers.add_parser(
+        "sync",
+        help="Sync backup points into <TARGETBASE>/.sync without rotating (requires sync_first 1)",
+    )
+    parser_sync.add_argument(
+        "dest",
+        nargs="?",
+        help="Optional destination path: sync only that backup point",
+    )
+
     # configtest command
     subparsers.add_parser(
         "configtest",
@@ -564,6 +575,42 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sync(args: argparse.Namespace) -> int:
+    """Sync backup points into the .sync staging directory.
+
+    Args:
+        args: Parsed command-line arguments (optional ``dest``)
+
+    Returns:
+        Exit code (0 for success)
+    """
+    config = load_config(args.config)
+    backup_manager = BackupManager(config)
+    dry_run = getattr(args, "dry_run", False)
+    only_dest = getattr(args, "dest", None)
+
+    try:
+        with lock_for(config):
+            backup_manager.sync(only_dest=only_dest, dry_run=dry_run)
+    except LockError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f"Error during sync: {e}", file=sys.stderr)
+        return 1
+
+    if backup_manager.failures:
+        print(
+            f"Error: sync completed with {len(backup_manager.failures)} failure(s)",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
 def cmd_configtest(args: argparse.Namespace) -> int:
     """Validate the configuration file and report problems.
 
@@ -840,6 +887,7 @@ def main() -> int:
         "weekly": cmd_weekly,
         "monthly": cmd_monthly,
         "run": cmd_run,
+        "sync": cmd_sync,
         "configtest": cmd_configtest,
         "recover": cmd_recover,
         "undel": cmd_undel,
