@@ -573,6 +573,48 @@ Notes:
   slot 1) and never writes a partial dump.
 - `--dry-run` prints the commands that would run without executing them.
 
+### Migrating from rsnapshot
+
+snapback reads most of an `rsnapshot.conf` directly. Point it at the file with
+`--config` and validate before trusting it:
+
+```bash
+snapback --config /etc/rsnapshot.conf configtest
+snapback --config /etc/rsnapshot.conf hourly
+```
+
+| rsnapshot directive | snapback handling |
+| --- | --- |
+| `snapshot_root <path>` | alias for `TARGETBASE` (trailing slash stripped) |
+| `retain <name> <count>` / `interval` | native |
+| `backup <src> <dest> [opts]` | native, incl. comma-separated `exclude=a,exclude=b` and `+rsync_long_args=…` |
+| `backup_script` / `backup_exec` | native, incl. `optional` / `required` |
+| `exclude` / `include` / `exclude_file` / `include_file` | native |
+| `cmd_cp` / `cmd_rsync` / `cmd_ssh` / `ssh_args` | native |
+| `rsync_short_args` / `rsync_long_args` | native (appended to the rsync command) |
+| `rsync_numtries` / `rsync_wait_between_tries` | aliases for `retries` / `retry_wait` |
+| `lockfile` / `stop_on_stale_lockfile` / `use_lazy_deletes` | native |
+| `sync_first` / `link_dest` / `one_fs` | native |
+| `cmd_preexec` / `cmd_postexec` / `stop_on_postexec_error` | native |
+| `verbose` / `loglevel` / `logfile` | parsed (`logfile` is used; levels documented below) |
+| `include_conf` | native (paths relative to the including file) |
+| `config_version` | accepted and reported by `configtest` |
+| `cmd_rm` / `cmd_logger` / `cmd_du` / `cmd_rsnapshot_diff` | accepted, ignored (snapback has its own `du`/`diff`) |
+| `no_create_root` | accepted; snapback always creates `TARGETBASE` (noted by `configtest`) |
+| `linux_lvm_*` | rejected with a clear "not supported" error |
+
+Notes:
+
+- Line continuation (a following line starting with whitespace) is supported,
+  and directives may be separated by tabs or spaces.
+- rsnapshot's default `rsync_long_args … --relative` is passed through. In that
+  mode the `backup` destination is a prefix and rsync appends the source path, so
+  several sources may share one destination (e.g. `backup /etc/ localhost/` and
+  `backup /home/ localhost/`), exactly like rsnapshot.
+- Unknown directives are still rejected, with a "did you mean …" suggestion for
+  typos.
+- `snapback recover`/`undel`/`delete` are additions rsnapshot does not have.
+
 ### Remote (SSH) Backups
 
 Remote sources use the standard rsync remote syntax and require an explicit
@@ -1602,6 +1644,7 @@ Be aware of these current limitations:
 - **No built-in snapshot verification**: No integrity checking or corruption detection
 - **No GUI or interactive recovery browsing**: Command-line only
 - **Restore is local-only**: `recover`/`undel` skip remote/SSH points (restore them manually with rsync/scp)
+- **No LVM snapshot support**: `linux_lvm_*` directives from rsnapshot configs are rejected with a clear message
 - **No bandwidth throttling UI**: rsync runs at full speed unless you pass `--bwlimit=…` via `RSYNC_PARAMS` or a backup point's `rsync_args`
 - **No email notifications**: No built-in alerts for failures or completion
 - **Tested scale**: Validated with ~100,000 files and ~100GB datasets

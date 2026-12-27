@@ -1,5 +1,6 @@
 """Configuration management for snapback."""
 
+import difflib
 import os
 import re
 import shlex
@@ -12,6 +13,21 @@ from .utils import is_dangerous_targetbase, is_safe_workspace_path
 DEFAULT_INTERVALS = [("hour", 24), ("day", 8), ("week", 5), ("month", 13)]
 LEGACY_INTERVAL_NAMES = ("hour", "day", "week", "month")
 INTERVAL_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+
+# Recognized rsnapshot-style directives (used for validation and typo hints).
+KNOWN_DIRECTIVES = (
+    "retain", "interval", "backup", "backup_exec", "backup_script",
+    "exclude", "include", "exclude_file", "include_file",
+    "snapshot_root", "config_version", "include_conf",
+    "cmd_cp", "cmd_rsync", "cmd_ssh", "cmd_rm", "cmd_logger", "cmd_du",
+    "cmd_rsnapshot_diff", "cmd_preexec", "cmd_postexec",
+    "ssh_args", "rsync_short_args", "rsync_long_args",
+    "rsync_numtries", "rsync_wait_between_tries", "retries", "retry_wait",
+    "lockfile", "stop_on_stale_lockfile", "use_lazy_deletes", "sync_first",
+    "link_dest", "one_fs", "verbose", "loglevel", "logfile",
+    "no_create_root", "stop_on_postexec_error", "allow_local_hooks",
+)
+IGNORED_DIRECTIVES = ("cmd_rm", "cmd_logger", "cmd_du", "cmd_rsnapshot_diff")
 
 
 class ConfigError(Exception):
@@ -176,6 +192,12 @@ class Config:
         one_fs: bool = False,
         cmd_ssh: Optional[str] = None,
         ssh_args: str = "",
+        rsync_short_args: str = "",
+        rsync_long_args: str = "",
+        verbose: int = 0,
+        loglevel: int = 0,
+        link_dest: bool = False,
+        compat_notes: Optional[List[str]] = None,
     ):
         """
         Initialize configuration.
@@ -215,6 +237,12 @@ class Config:
             one_fs: Add -x to rsync (do not cross filesystems)
             cmd_ssh: Path/name of the ssh binary (default: ``ssh``)
             ssh_args: Extra ssh arguments (string, shell-quoted)
+            rsync_short_args: rsnapshot-compatible short rsync args
+            rsync_long_args: rsnapshot-compatible long rsync args
+            verbose: rsnapshot verbose level (0-5)
+            loglevel: rsnapshot log level (0-9)
+            link_dest: Use rsync --link-dest for the lowest interval
+            compat_notes: Notes about accepted/ignored rsnapshot directives
         """
         self.target_base = os.path.expanduser(targetbase)  # Use target_base for consistency
         self.rsync_params = rsync_params
@@ -252,6 +280,12 @@ class Config:
         self.one_fs = bool(one_fs)
         self.cmd_ssh = cmd_ssh or "ssh"
         self.ssh_args = ssh_args or ""
+        self.rsync_short_args = rsync_short_args or ""
+        self.rsync_long_args = rsync_long_args or ""
+        self.verbose = int(verbose or 0)
+        self.loglevel = int(loglevel or 0)
+        self.link_dest = bool(link_dest)
+        self.compat_notes = list(compat_notes or [])
 
         # Intervals
         if intervals:
@@ -320,22 +354,28 @@ class Config:
             if count < 1:
                 raise ConfigError(f"Interval '{name}' must retain at least 1 snapshot")
 
-        # Backup points and destination collisions
+        # Backup points and destination collisions. With rsync --relative
+        # (rsnapshot's default) the destination is a prefix and the source path is
+        # appended, so several sources may share one destination.
         points = self.iter_sources()
+        relative_mode = self.relative_mode
         seen_dests = {}
         for point in points:
-            if point.dest == "" and len(points) > 1:
+            if point.dest == "" and len(points) > 1 and not relative_mode:
                 raise ConfigError(
                     "Only one backup point may target the snapshot root (empty destination); "
                     f"check DIRS/backup definitions ({point.source})"
                 )
             if point.dest in seen_dests:
-                raise ConfigError(
-                    f"Destination collision: '{point.dest}' is used by both "
-                    f"{seen_dests[point.dest]} and {point.source}. "
-                    f"Use a 'backup <source> <dest>' line to give each source a unique path."
-                )
-            seen_dests[point.dest] = point.source
+                previous_source = seen_dests[point.dest]
+                if not relative_mode or previous_source == point.source:
+                    raise ConfigError(
+                        f"Destination collision: '{point.dest}' is used by both "
+                        f"{previous_source} and {point.source}. "
+                        f"Use a 'backup <source> <dest>' line to give each source a unique path."
+                    )
+            else:
+                seen_dests[point.dest] = point.source
 
         # backup_script destinations must not collide with backup points or each other
         for exec_point in self.exec_points:
@@ -514,6 +554,30 @@ class Config:
     # ------------------------------------------------------------------
     # Interval helpers
     # ------------------------------------------------------------------
+
+    @property
+    def relative_mode(self) -> bool:
+        """True when rsync is configured with --relative (rsnapshot default).
+
+        In that mode a backup destination is a prefix and rsync appends the
+        source path, so several sources may share the same destination.
+        """
+        try:
+            tokens = shlex.split(self.rsync_long_args) + shlex.split(
+                self.rsync_short_args
+            )
+        except ValueError:
+            tokens = []
+        for token in tokens:
+            if token == "--relative" or token == "-R":
+                return True
+            if (
+                token.startswith("-")
+                and not token.startswith("--")
+                and "R" in token[1:]
+            ):
+                return True
+        return False
 
     @property
     def ssh_args_list(self) -> List[str]:
@@ -814,6 +878,12 @@ class Config:
             one_fs=settings.get("one_fs", False),
             cmd_ssh=settings.get("cmd_ssh"),
             ssh_args=settings.get("ssh_args", ""),
+            rsync_short_args=settings.get("rsync_short_args", ""),
+            rsync_long_args=settings.get("rsync_long_args", ""),
+            verbose=settings.get("verbose", 0),
+            loglevel=settings.get("loglevel", 0),
+            link_dest=settings.get("link_dest", False),
+            compat_notes=parsed["notes"],
         )
 
     @staticmethod
@@ -844,19 +914,34 @@ class Config:
             "exclude_files": [],
             "include_files": [],
             "settings": {},
+            "notes": [],
         }
 
         value_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 
         try:
             with open(config_path, "r") as f:
-                lines = f.readlines()
+                raw_lines = f.readlines()
         except OSError as e:
             raise ConfigError(f"Cannot read configuration file {config_path}: {e}")
 
+        # rsnapshot allows continuation lines that start with whitespace; join
+        # them to the previous logical line and keep its starting line number.
+        logical_lines: list[tuple[int, str]] = []
+        for lineno, raw_line in enumerate(raw_lines, start=1):
+            if (
+                raw_line[:1] in (" ", "\t")
+                and logical_lines
+                and not logical_lines[-1][1].lstrip().startswith("#")
+            ):
+                prev_lineno, prev_text = logical_lines[-1]
+                logical_lines[-1] = (prev_lineno, prev_text.rstrip("\n") + " " + raw_line.strip())
+            else:
+                logical_lines.append((lineno, raw_line))
+
         base_dir = Path(config_path).parent
 
-        for lineno, raw_line in enumerate(lines, start=1):
+        for lineno, raw_line in logical_lines:
             line = raw_line.strip()
             if not line or line.startswith("#"):
                 continue
@@ -904,6 +989,12 @@ class Config:
 
             def err(message: str, _lineno: int = lineno):
                 raise ConfigError(f"{config_path}:{_lineno}: {message}")
+
+            if directive == "linux_lvm_snapshotname" or directive.startswith("linux_lvm_"):
+                err(
+                    f"linux_lvm_* directives are not supported by snapback: '{directive}'. "
+                    f"Remove the LVM backup point or use a separate snapshot step."
+                )
 
             if directive in ("retain", "interval"):
                 if len(args) != 2:
@@ -1010,6 +1101,49 @@ class Config:
                 )
             elif directive == "one_fs":
                 parsed["settings"]["one_fs"] = cls._parse_bool(args, err, "one_fs")
+            elif directive == "snapshot_root":
+                if not args:
+                    err("snapshot_root requires a path")
+                # rsnapshot strips trailing slashes from snapshot_root
+                root = args[0]
+                parsed["values"]["TARGETBASE"] = root.rstrip("/") or "/"
+            elif directive == "config_version":
+                if not args:
+                    err("config_version requires a version")
+                parsed["notes"].append(f"config_version {args[0]} accepted")
+            elif directive in IGNORED_DIRECTIVES:
+                parsed["notes"].append(
+                    f"'{directive}' is not used by snapback and was ignored"
+                )
+            elif directive == "no_create_root":
+                value = cls._parse_bool(args, err, "no_create_root")
+                parsed["settings"]["no_create_root"] = value
+                if value:
+                    parsed["notes"].append(
+                        "no_create_root is ignored: snapback always creates TARGETBASE"
+                    )
+            elif directive == "rsync_short_args":
+                if not args:
+                    err("rsync_short_args requires arguments")
+                parsed["settings"]["rsync_short_args"] = shlex.join(args)
+            elif directive == "rsync_long_args":
+                if not args:
+                    err("rsync_long_args requires arguments")
+                parsed["settings"]["rsync_long_args"] = shlex.join(args)
+            elif directive in ("verbose", "loglevel"):
+                if not args:
+                    err(f"{directive} requires a level")
+                try:
+                    level = int(args[0])
+                except ValueError:
+                    err(f"{directive} must be an integer, got '{args[0]}'")
+                if level < 0:
+                    err(f"{directive} cannot be negative")
+                parsed["settings"][directive] = level
+            elif directive == "link_dest":
+                parsed["settings"]["link_dest"] = cls._parse_bool(
+                    args, err, "link_dest"
+                )
             elif directive == "cmd_ssh":
                 if not args:
                     err("cmd_ssh requires a path")
@@ -1072,8 +1206,13 @@ class Config:
                 parsed["exclude_files"].extend(sub["exclude_files"])
                 parsed["include_files"].extend(sub["include_files"])
                 parsed["settings"].update(sub["settings"])
+                parsed["notes"].extend(sub["notes"])
             else:
-                err(f"unknown configuration directive: '{tokens[0]}'")
+                suggestions = difflib.get_close_matches(
+                    directive, KNOWN_DIRECTIVES, n=1, cutoff=0.6
+                )
+                hint = f" (did you mean '{suggestions[0]}'?)" if suggestions else ""
+                err(f"unknown configuration directive: '{tokens[0]}'{hint}")
 
         return parsed
 
@@ -1088,19 +1227,54 @@ class Config:
             return False
         err(f"{name} must be 0 or 1, got '{value}'")
 
+    @staticmethod
+    def _split_backup_options(option_tokens: list) -> list:
+        """Split rsnapshot-style comma-separated options.
+
+        rsnapshot writes per-point options as comma-separated key=value pairs,
+        e.g. ``exclude=mtab,exclude=core``; a comma inside a value stays part of
+        that value when the following segment has no ``=``.
+        """
+        keys = {
+            "exclude",
+            "include",
+            "exclude_file",
+            "include_file",
+            "rsync_args",
+            "rsync_long_args",
+            "rsync_short_args",
+            "one_fs",
+        }
+        expanded: list[str] = []
+        for token in option_tokens:
+            parts = token.split(",")
+            current = parts[0]
+            for part in parts[1:]:
+                candidate_key = part.split("=", 1)[0].lstrip("+")
+                if "=" in part and candidate_key in keys:
+                    expanded.append(current)
+                    current = part
+                else:
+                    current = f"{current},{part}"
+            expanded.append(current)
+        return expanded
+
     @classmethod
     def _parse_backup_point(cls, source: str, dest_token: str, options: list, err) -> BackupPoint:
         point = BackupPoint(source=source)
 
-        option_tokens: list[str] = []
-        if "=" in dest_token and dest_token.split("=", 1)[0].lstrip("+") in (
+        option_keys = {
             "exclude",
             "include",
             "exclude_file",
+            "include_file",
             "rsync_args",
             "rsync_long_args",
             "rsync_short_args",
-        ):
+            "one_fs",
+        }
+        option_tokens: list[str] = []
+        if "=" in dest_token and dest_token.split("=", 1)[0].lstrip("+") in option_keys:
             # No explicit destination; destination defaults to source basename.
             option_tokens = [dest_token, *options]
             dest_raw = ""
@@ -1116,7 +1290,7 @@ class Config:
 
         point.dest = _normalize_dest(dest_raw, source)
 
-        for token in option_tokens:
+        for token in cls._split_backup_options(option_tokens):
             if "=" not in token:
                 err(f"invalid backup option '{token}' (expected key=value)")
             key, value = token.split("=", 1)
@@ -1127,8 +1301,14 @@ class Config:
                 point.includes.extend([p for p in value.split(",") if p])
             elif key == "exclude_file":
                 point.exclude_files.append(value)
+            elif key == "include_file":
+                if value:
+                    point.rsync_args.append(f"--include-from={value}")
             elif key in ("rsync_args", "rsync_long_args", "rsync_short_args"):
                 point.rsync_args.extend(shlex.split(value))
+            elif key == "one_fs":
+                if value.strip().lower() in ("1", "yes", "true", "on"):
+                    point.rsync_args.append("-x")
             else:
                 err(f"unknown backup option '{key}'")
         return point

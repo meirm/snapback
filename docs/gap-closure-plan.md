@@ -379,7 +379,12 @@ rsnapshot.conf". Also fixes option-syntax divergence in `backup` lines.
 - Line continuations (rsnapshot allows leading whitespace continuation lines):
   join a line starting with space/tab to the previous line before parsing.
 - `backup` point options: support both `key=value,key=value` repeated and the
-  existing space-separated `key=value` tokens.
+  existing space-separated `key=value` tokens. Comma splitting only starts a new
+  option when the next segment looks like a known `key=value`; otherwise the
+  comma stays in the value (`exclude=a,b`).
+- rsnapshot's default `rsync_long_args … --relative` is honored: destinations
+  become prefixes appended with the source path, so multiple backup points may
+  share a destination without a collision error.
 - Unknown directives still error, but the message suggests the nearest known
   directive (difflib) to ease migration.
 

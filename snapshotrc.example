@@ -79,6 +79,11 @@ RSYNC_PARAMS=''
 #one_fs 1
 #backup root@files.example.com:/etc/ files.example.com/etc/
 
+# rsnapshot compatibility: this file also parses rsnapshot.conf-style
+# directives — snapshot_root, retain, backup, backup_script, backup_exec,
+# exclude/include, cmd_ssh, ssh_args, rsync_short_args, rsync_long_args,
+# link_dest, one_fs, verbose, loglevel, config_version, include_conf.
+# cmd_rm/cmd_logger/cmd_du are accepted and ignored; linux_lvm_* is rejected.
 # Validate this file any time with: snapback configtest
 
 

@@ -66,6 +66,12 @@ class BackupManager:
         if self.config.one_fs:
             cmd.append("-x")
 
+        # rsnapshot-compatible rsync argument directives
+        if self.config.rsync_short_args:
+            cmd.extend(shlex.split(self.config.rsync_short_args))
+        if self.config.rsync_long_args:
+            cmd.extend(shlex.split(self.config.rsync_long_args))
+
         if is_remote_source(source):
             ssh_cmd = self.config.cmd_ssh
             ssh_extra = self.config.ssh_args_list

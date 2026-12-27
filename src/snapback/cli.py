@@ -637,6 +637,8 @@ def cmd_configtest(args: argparse.Namespace) -> int:
         print(f"    {point.source} -> {dest}")
     print(f"  lockfile:    {config.lockfile or 'disabled'}")
     print(f"  lazy delete: {'on' if config.use_lazy_deletes else 'off'}")
+    for note in config.compat_notes:
+        print(f"  note:        {note}")
 
     if not shutil.which(config.cmd_rsync):
         print(f"Error: rsync binary not found: {config.cmd_rsync}", file=sys.stderr)
