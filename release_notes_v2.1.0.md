@@ -228,18 +228,18 @@ This security-focused release implements comprehensive path validation and works
 
 ## 📦 Installation
 
-### Install from PyPI (when published)
+### Install from source (PyPI name is taken by an unrelated project)
 ```bash
-pip install snapback==2.1.0
+pip install git+https://github.com/meirm/snapback.git@v2.1.0  # if tagged
 # or
-uv pip install snapback==2.1.0
+uv pip install git+https://github.com/meirm/snapback.git@v2.1.0  # if tagged
 ```
 
 ### Upgrade Existing Installation
 ```bash
-pip install --upgrade snapback
+pip install --upgrade git+https://github.com/meirm/snapback.git
 # or
-uv pip install --upgrade snapback
+uv tool upgrade snapback   # if installed with uv tool install from git
 ```
 
 ### Verify Installation

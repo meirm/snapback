@@ -139,37 +139,50 @@ uv --version
 
 ## Installation
 
-### Option 1: Install from PyPI (Recommended when published)
+snapback is distributed from this repository (source, Python wheels/sdists you
+build locally, and a container image). It is **not published on PyPI** — the
+`snapback` name on PyPI belongs to an unrelated project, so do not
+`pip install snapback`.
+
+### Option 1: Install as a tool from Git (Recommended)
 
 ```bash
-pip install snapback
+# Isolated global install with uv
+uv tool install git+https://github.com/meirm/snapback.git
+
+# or with pipx
+pipx install git+https://github.com/meirm/snapback.git
 ```
 
-### Option 2: Install with uv (Recommended for development)
+### Option 2: Install into a virtual environment from Git
 
 ```bash
-uv pip install snapback
+python -m venv ~/.local/share/snapback-venv
+. ~/.local/share/snapback-venv/bin/activate
+pip install git+https://github.com/meirm/snapback.git
+# or: uv pip install git+https://github.com/meirm/snapback.git
 ```
 
-From a cloned repository, `uv sync` sets up everything — the project and the `dev` dependency
-group (pytest, coverage, black, ruff) — in one step:
+### Option 3: Clone and install for development
 
 ```bash
 git clone https://github.com/meirm/snapback.git
 cd snapback
+
+# Sets up the project and the dev dependency group (pytest, coverage, black, ruff)
 uv sync
+# or: uv pip install -e ".[dev]"    /    pip install -e ".[dev]"
 ```
 
-### Option 3: Install from Source
+### Option 4: Build and install a wheel locally
 
 ```bash
-# Clone the repository
-git clone https://github.com/meirm/snapback.git
-cd snapback
-
-# Install in development mode, with the test and lint tools
-uv pip install -e ".[dev]"    # or: pip install -e ".[dev]"
+uv build --out-dir dist          # or: python -m build (install 'build' first)
+pip install dist/snapback-*-py3-none-any.whl
 ```
+
+The `Dockerfile` also provides a `runtime` target for container deployments
+(`make container-build` builds the `test` image; see [Container Testing](#container-testing)).
 
 ### Verify Installation
 
@@ -1009,9 +1022,8 @@ Removes a specific path from the hour-0 snapshot. Useful for removing accidental
 Complete walkthrough from installation to first backup:
 
 ```bash
-# 1. Install snapback
-pip install snapback
-# or: uv pip install snapback
+# 1. Install snapback (see Installation above)
+uv tool install git+https://github.com/meirm/snapback.git
 
 # 2. Create configuration
 cat > ~/.snapshotrc << 'EOF'

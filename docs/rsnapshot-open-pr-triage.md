@@ -36,7 +36,7 @@ code path in snapback (`src/snapback/*.py`) with local experiments. Every
 | #123 | `cmd_mkbackupdir` option (Btrfs subvolumes) | feature | **No** (non-goal) | Tied to `cmd_cp`/`cmd_rm` being Btrfs subvolume commands. |
 | #138 / #140 | Btrfs snapshots / subvolumes | feature | **No** (non-goal) | Requires filesystem-specific snapshot logic. |
 | #205 | LVM options / LVM mount | feature | **No** (rejected) | `linux_lvm_*` directives are rejected with a clear "not supported" error. |
-| #379 | Native packages (EPM) | packaging | **No** | snapback ships Python wheels/PyPI, Docker, Makefile. |
+| #379 | Native packages (EPM) | packaging | **No** | snapback ships Python wheels/sdist (built from source), a container image and a Makefile; no PyPI publication. |
 
 ---
 
@@ -318,7 +318,7 @@ data today and should go first.
 - Btrfs subvolumes / `cmd_mkbackupdir` (PR #123/#138/#140) — filesystem-specific
   snapshot orchestration; users can wrap `snapback` with their own Btrfs tools
   or use `link_dest` (same-filesystem hard links already avoid copies).
-- Native packaging via EPM (PR #379) — Python packaging/PyPI is the delivery path.
+- Native packaging via EPM (PR #379) — delivery is Git + locally built Python wheels/sdist and the container image (PyPI name is taken by an unrelated project).
 - `rsnapshot-copy` utility (PR #375) — not part of snapback; add later only if
   there is demand.
 - `rsnapreport.pl` parity (issues #356/#371) — `snapback du`/`report` are the
