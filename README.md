@@ -66,7 +66,8 @@ The modern Python 3.10+ implementation features comprehensive testing (376 tests
   - Slot 0 of each interval is the current one, so 24 hourly slots hold 23 hours of history
 
 - **Space-Efficient Storage**
-  - Hard links via `cp -al` (with a symlink-preserving Python fallback) for unchanged files
+  - Hard links via rsync `--link-dest` by default (`cp -al` via `link_dest 0`,
+    with a symlink-preserving Python fallback) for unchanged files
   - Only modified files consume additional space
   - Typical storage: 1.5-3x source size (vs 20-40x for full copies)
 
@@ -535,8 +536,9 @@ retain month 13
 #cmd_cp /bin/cp
 #cmd_rsync /usr/bin/rsync
 
-# Use rsync --link-dest instead of a hard-link copy (cp -al) for the lowest
-# interval / .sync staging (rsync builds the snapshot tree directly)
+# Use rsync --link-dest for the lowest interval / .sync staging (default: 1).
+# Set to 0 to use hard-link copies with cp -al instead; cp -al shares inodes so
+# metadata-only changes (mode/owner) can propagate into older snapshots.
 #link_dest 1
 ```
 
@@ -580,23 +582,32 @@ Notes:
   slot 1) and never writes a partial dump.
 - `--dry-run` prints the commands that would run without executing them.
 
-### `link_dest` (rsync-native hard links)
+### `link_dest` (rsync-native hard links, enabled by default)
 
 ```bash
-link_dest 1
+link_dest 1        # default
+link_dest 0        # use cp -al hard-link copies instead
 ```
 
-With `link_dest 1`, snapback does not copy the previous slot with `cp -al`.
-Instead slot 0 is created empty and every rsync runs with
+With `link_dest 1` (the default), snapback does not copy the previous slot with
+`cp -al`. Instead slot 0 is created empty and every rsync runs with
 `--link-dest=<previous slot>/<dest>`, so rsync itself hard-links unchanged files
 and writes only new content. With `sync_first 1`, `snapback sync` stages into
 `.sync.new` using `--link-dest` and swaps it into `.sync` only after a fully
 successful sync.
 
+Why it is the default: plain `cp -al` hard links share inodes between snapshots.
+GNU rsync `-a` updates permissions/ownership in place when only metadata changed,
+which would alter the older snapshot too (rsnapshot issue #344). With
+`--link-dest`, rsync copies the file instead of linking it when attributes
+differ, so previous snapshots keep their metadata.
+
 Tradeoffs:
 
 - `cmd_cp` is ignored for lowest-interval snapshots (`configtest` warns when
   both are set).
+- `link_dest 0` switches to `cp -al`; `configtest` prints a warning that
+  metadata-only changes can propagate into older snapshots in that mode.
 - Like rsnapshot, if a source is unavailable when a snapshot is built, the new
   slot will not contain that point and the next run must copy it again (the
   previous slot is still retained until rotation drops it).
@@ -624,7 +635,7 @@ snapback --config /etc/rsnapshot.conf hourly
 | `rsync_short_args` / `rsync_long_args` | native (appended to the rsync command) |
 | `rsync_numtries` / `rsync_wait_between_tries` | aliases for `retries` / `retry_wait` |
 | `lockfile` / `stop_on_stale_lockfile` / `use_lazy_deletes` | native |
-| `sync_first` / `link_dest` / `one_fs` | native |
+| `sync_first` / `link_dest` / `one_fs` | native (note: snapback defaults `link_dest` to `1`) |
 | `cmd_preexec` / `cmd_postexec` / `stop_on_postexec_error` | native |
 | `verbose` / `loglevel` / `logfile` | parsed (`logfile` is used; levels documented below) |
 | `include_conf` | native (paths relative to the including file) |
@@ -816,7 +827,8 @@ Creates a new hourly snapshot by:
 1. Retiring the oldest slot (hour-23 is deleted, or moved aside first when
    `use_lazy_deletes 1` is set)
 2. Shifting the remaining slots up (hour-22 → hour-23, …, hour-0 → hour-1)
-3. Creating hour-0 as a hard-link copy of hour-1 (or an empty directory on the first run)
+3. Creating hour-0 with rsync `--link-dest` against hour-1 (or a hard-link
+   copy of hour-1 when `link_dest 0`, or an empty directory on the first run)
 4. Running rsync for every backup point to update hour-0 with current data
 
 **Note**: This is the main backup command. Run it via cron every hour. If rsync
@@ -1251,7 +1263,7 @@ duplicate copy and no cross-tier side effect on unrelated intervals.
 1. **Hourly** (`snapback hourly`):
    - hour-23 is deleted (or moved to `_delete.<pid>.hour-23` with `use_lazy_deletes 1`)
    - All hourly slots shift up (hour-22 → hour-23, …, hour-0 → hour-1)
-   - hour-0 is created as a hard-link copy of hour-1
+   - hour-0 is built with rsync `--link-dest` from hour-1 (hard-link copy when `link_dest 0`)
    - rsync updates hour-0 with current data
 
 2. **Daily** (`snapback daily`):
@@ -1280,7 +1292,8 @@ hold a lockfile, so overlapping cron jobs cannot interleave rotations.
 
 ### Hard Link Magic
 
-The key to snapback's space efficiency is hard links created by `cp -al`:
+The key to snapback's space efficiency is hard links created by rsync
+`--link-dest` (default) or `cp -al` (`link_dest 0`):
 
 - **Hard links** point to the same data on disk
 - Multiple filenames can reference the same file content

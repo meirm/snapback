@@ -75,8 +75,9 @@ def test_unavailable_remote_keeps_previous_snapshot_and_lazy_delete(
     assert manager.failures, "failed remote sync must be reported"
     # previous snapshot is preserved (rotated to hour-1)
     assert (base / "hour-1" / "host" / "data" / "data.txt").read_text() == "v1-original"
-    # hour-0 kept the previous content because rsync failed
-    assert (base / "hour-0" / "host" / "data" / "data.txt").read_text() == "v1-original"
+    # link_dest (default): the failed point is absent from the new slot; the
+    # next successful run re-syncs it from scratch (documented link_dest caveat)
+    assert not (base / "hour-0" / "host" / "data" / "data.txt").exists()
     # lazy-deleted oldest slot is kept because the run failed
     assert list(base.glob("_delete.*"))
 

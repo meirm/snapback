@@ -52,22 +52,24 @@ def test_sync_then_rotate_with_failure_injection(tmp_path, real_rsync, capsys):
     assert (base / "hour-0" / "source" / "file.txt").read_text() == "v1"
     assert not (base / ".sync").exists()
 
-    # Break rsync again: sync fails, but leaves .sync seeded from hour-0 intact
+    # Break rsync: the staged sync fails and is discarded; there is no .sync
+    # left behind (and no .sync.new), and hour-0 is untouched.
     (source / "file.txt").write_text("v2-not-synced")
     config.cmd_rsync = str(false_bin)
     manager = BackupManager(config)
     manager.sync()
     assert manager.failures
-    assert (base / ".sync" / "source" / "file.txt").read_text() == "v1"
+    assert not (base / ".sync").exists()
+    assert not (base / ".sync.new").exists()
 
-    # hourly still rotates and promotes the previously synced data
+    # hourly refuses to rotate without a successful sync
     manager = BackupManager(config)
     manager.hourly_backup()
-    assert manager.failures == []
+    assert manager.failures
     assert (base / "hour-0" / "source" / "file.txt").read_text() == "v1"
-    assert (base / "hour-1" / "source" / "file.txt").read_text() == "v1"
+    assert not (base / "hour-1" / "source" / "file.txt").exists()
 
-    # Fix rsync: next sync picks up v2 and rotates
+    # Fix rsync: sync picks up v2 and rotates
     config.cmd_rsync = real_rsync
     manager = BackupManager(config)
     manager.sync()

@@ -196,7 +196,7 @@ class Config:
         rsync_long_args: str = "",
         verbose: int = 0,
         loglevel: int = 0,
-        link_dest: bool = False,
+        link_dest: bool = True,
         compat_notes: Optional[List[str]] = None,
     ):
         """
@@ -241,7 +241,8 @@ class Config:
             rsync_long_args: rsnapshot-compatible long rsync args
             verbose: rsnapshot verbose level (0-5)
             loglevel: rsnapshot log level (0-9)
-            link_dest: Use rsync --link-dest for the lowest interval
+            link_dest: Use rsync --link-dest for the lowest interval (default
+                True; set False to use cp -al hard-link copies instead)
             compat_notes: Notes about accepted/ignored rsnapshot directives
         """
         self.target_base = os.path.expanduser(targetbase)  # Use target_base for consistency
@@ -882,7 +883,7 @@ class Config:
             rsync_long_args=settings.get("rsync_long_args", ""),
             verbose=settings.get("verbose", 0),
             loglevel=settings.get("loglevel", 0),
-            link_dest=settings.get("link_dest", False),
+            link_dest=settings.get("link_dest", True),
             compat_notes=parsed["notes"],
         )
 
@@ -1397,6 +1398,12 @@ RSYNC_PARAMS='--max-size=1.5m'
 # Decouple rsync from rotation: `snapback sync` fills <TARGETBASE>/.sync,
 # `snapback hourly` only rotates and promotes .sync to hour-0.
 #sync_first 1
+
+# link_dest is enabled by default: the lowest interval is built with
+# rsync --link-dest, which keeps unchanged files hard-linked and avoids
+# metadata changes leaking into older snapshots. Set to 0 to use cp -al
+# hard-link copies instead (metadata-only changes can then propagate).
+#link_dest 1
 
 # Remote (ssh) backup points. Remote sources require an explicit destination
 # and are rejected in project-local mode.

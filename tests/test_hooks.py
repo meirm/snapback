@@ -158,7 +158,7 @@ def test_backup_script_output_is_synced_to_destination(tmp_path, real_rsync):
     assert (snap / "source" / "file.txt").exists()
 
 
-def test_backup_script_required_failure_preserves_previous_data(tmp_path, real_rsync):
+def test_backup_script_required_failure_keeps_previous_snapshot(tmp_path, real_rsync):
     good = _script(tmp_path / "good.sh", 'echo "good" > data.txt\n')
     bad = _script(tmp_path / "bad.sh", "exit 9\n")
     config_path, _ = _project(tmp_path, f"backup_script {good} db/\n")
@@ -180,7 +180,38 @@ def test_backup_script_required_failure_preserves_previous_data(tmp_path, real_r
     backup.hourly_backup()
 
     assert backup.failures
-    # hour-0 is a hard-link copy of previous hour-0, so old data survives
+    # default link_dest mode: the previous snapshot (now hour-1) keeps the good
+    # data, and the failed slot contains no partial dump
+    assert (
+        tmp_path / "snapshots" / "hour-1" / "db" / "data.txt"
+    ).read_text().strip() == "good"
+    assert not (tmp_path / "snapshots" / "hour-0" / "db" / "data.txt").exists()
+
+
+def test_backup_script_failure_with_cp_al_mode_preserves_slot_content(tmp_path, real_rsync):
+    """With link_dest 0 the hard-link copy keeps the old data in hour-0 too."""
+    good = _script(tmp_path / "good.sh", 'echo "good" > data.txt\n')
+    bad = _script(tmp_path / "bad.sh", "exit 9\n")
+    config_path, _ = _project(
+        tmp_path, f"link_dest 0\nsync_first 0\nbackup_script {good} db/\n"
+    )
+    config = Config.load(str(config_path))
+    BackupManager(config).hourly_backup()
+    assert (
+        tmp_path / "snapshots" / "hour-0" / "db" / "data.txt"
+    ).read_text().strip() == "good"
+
+    config_path.write_text(
+        f"DIRS='{tmp_path / 'source'}'\n"
+        f"TARGETBASE='{tmp_path / 'snapshots'}'\n"
+        "link_dest 0\n"
+        f"backup_script {bad} db/ required\n"
+    )
+    config = Config.load(str(config_path))
+    backup = BackupManager(config)
+    backup.hourly_backup()
+
+    assert backup.failures
     assert (
         tmp_path / "snapshots" / "hour-0" / "db" / "data.txt"
     ).read_text().strip() == "good"

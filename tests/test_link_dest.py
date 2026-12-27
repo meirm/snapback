@@ -169,3 +169,37 @@ def test_configtest_warns_when_link_dest_and_cmd_cp(tmp_path, capsys):
     args.config = str(config_path)
     assert cmd_configtest(args) == 0
     assert "cmd_cp is ignored" in capsys.readouterr().err
+
+
+def test_link_dest_is_the_default(tmp_path):
+    """New configurations default to link_dest (safe metadata handling)."""
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "f.txt").write_text("x")
+    config_path = tmp_path / "snapback.conf"
+    config_path.write_text(
+        f"DIRS='{source}'\nTARGETBASE='{tmp_path / 'snapshots'}'\n"
+    )
+    config = Config.load(str(config_path))
+    assert config.link_dest is True
+
+    # explicit opt-out
+    config_path.write_text(
+        f"DIRS='{source}'\nTARGETBASE='{tmp_path / 'snapshots'}'\nlink_dest 0\n"
+    )
+    assert Config.load(str(config_path)).link_dest is False
+
+
+def test_configtest_warns_when_link_dest_disabled(tmp_path, capsys):
+    source = tmp_path / "source"
+    source.mkdir()
+    config_path = tmp_path / "snapback.conf"
+    config_path.write_text(
+        f"DIRS='{source}'\nTARGETBASE='{tmp_path / 'snapshots'}'\nlink_dest 0\n"
+    )
+    args = MagicMock()
+    args.config = str(config_path)
+    assert cmd_configtest(args) == 0
+    err = capsys.readouterr().err
+    assert "metadata-only changes" in err
+    assert "older snapshots" in err

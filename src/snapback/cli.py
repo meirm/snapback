@@ -800,6 +800,12 @@ def cmd_configtest(args: argparse.Namespace) -> int:
             "snapshots (rsync --link-dest builds them)",
             file=sys.stderr,
         )
+    if not config.link_dest:
+        print(
+            "Warning: link_dest 0 uses cp -al hard-link copies; metadata-only "
+            "changes (mode/owner) can propagate into older snapshots",
+            file=sys.stderr,
+        )
 
     for point in config.iter_sources():
         source = Path(point.source).expanduser()
