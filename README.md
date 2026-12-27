@@ -504,6 +504,10 @@ retain month 13
 # allow per-source filters. Destinations are relative to the snapshot dir.
 #backup /srv/data/data srv-data/ exclude=*.tmp,*.log rsync_args=--bwlimit=16
 #backup /etc etc/
+# Per-point option values keep their quotes (spaces stay in one rsync argument).
+# Repeat the key for multiple arguments; commas separate options (quotes respected):
+#backup /srv/data/data srv-data/ exclude="cache dir",exclude=*.tmp
+#    rsync_args=--bwlimit=16 +rsync_long_args="--rsync-path=sudo rsync"
 
 # Remote backup points use rsync over ssh. An explicit destination is required.
 #cmd_ssh /usr/bin/ssh

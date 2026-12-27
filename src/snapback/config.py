@@ -149,6 +149,105 @@ def _normalize_dest(dest: str, source: str) -> str:
     return "/".join(parts)
 
 
+def _split_quoted_tokens(text: str) -> list:
+    """Split on unquoted whitespace while preserving quote characters.
+
+    Used for ``backup`` lines where quoted option values must keep their
+    grouping (e.g. ``rsync_args=--exclude="foo bar"``).
+    """
+    tokens: list = []
+    current: list = []
+    quote = None
+    escape = False
+    for ch in text:
+        if escape:
+            current.append(ch)
+            escape = False
+            continue
+        if quote:
+            current.append(ch)
+            if ch == "\\" and quote == '"':
+                escape = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            current.append(ch)
+            continue
+        if ch.isspace():
+            if current:
+                tokens.append("".join(current))
+                current = []
+            continue
+        current.append(ch)
+    if current:
+        tokens.append("".join(current))
+    return tokens
+
+
+def _find_unquoted(text: str, chars: str) -> int:
+    """Return the index of the first character in ``chars`` outside quotes."""
+    quote = None
+    escape = False
+    for index, ch in enumerate(text):
+        if escape:
+            escape = False
+            continue
+        if quote:
+            if ch == "\\" and quote == '"':
+                escape = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            continue
+        if ch in chars:
+            return index
+    return -1
+
+
+def _split_unquoted_commas(text: str) -> list:
+    """Split on commas that are not inside quotes."""
+    parts: list = []
+    current: list = []
+    quote = None
+    escape = False
+    for ch in text:
+        if escape:
+            current.append(ch)
+            escape = False
+            continue
+        if quote:
+            current.append(ch)
+            if ch == "\\" and quote == '"':
+                escape = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            current.append(ch)
+            continue
+        if ch == ",":
+            parts.append("".join(current))
+            current = []
+            continue
+        current.append(ch)
+    parts.append("".join(current))
+    return parts
+
+
+def _unquote_value(raw: str) -> str:
+    """Unquote a single raw token/value, preserving spaces inside quotes."""
+    try:
+        parts = shlex.split(raw)
+    except ValueError:
+        return raw.strip().strip("'\"")
+    return " ".join(parts)
+
+
 class Config:
     """
     Configuration for snapback backup system.
@@ -1021,11 +1120,13 @@ class Config:
                 parsed["intervals"].append((name, count_int))
 
             elif directive == "backup":
-                if len(args) < 2:
+                raw_tokens = _split_quoted_tokens(line)
+                raw_args = raw_tokens[1:]
+                if len(raw_args) < 2:
                     err("backup requires: backup <source> <destination> [options]")
-                source = args[0]
-                dest_token = args[1]
-                options = args[2:]
+                source = _unquote_value(raw_args[0])
+                dest_token = raw_args[1]
+                options = raw_args[2:]
                 point = cls._parse_backup_point(source, dest_token, options, err)
                 parsed["backup_points"].append(point)
                 parsed["points"].append(point)
@@ -1244,8 +1345,8 @@ class Config:
         """Split rsnapshot-style comma-separated options.
 
         rsnapshot writes per-point options as comma-separated key=value pairs,
-        e.g. ``exclude=mtab,exclude=core``; a comma inside a value stays part of
-        that value when the following segment has no ``=``.
+        e.g. ``exclude=mtab,exclude=core``; a comma inside a quoted value or a
+        value fragment without ``=`` stays part of that value.
         """
         keys = {
             "exclude",
@@ -1257,13 +1358,16 @@ class Config:
             "rsync_short_args",
             "one_fs",
         }
-        expanded: list[str] = []
+        expanded: list = []
         for token in option_tokens:
-            parts = token.split(",")
+            parts = _split_unquoted_commas(token)
             current = parts[0]
             for part in parts[1:]:
-                candidate_key = part.split("=", 1)[0].lstrip("+")
-                if "=" in part and candidate_key in keys:
+                eq_index = _find_unquoted(part, "=")
+                candidate_key = (
+                    part[:eq_index].lstrip("+") if eq_index != -1 else ""
+                )
+                if eq_index != -1 and candidate_key in keys:
                     expanded.append(current)
                     current = part
                 else:
@@ -1285,13 +1389,17 @@ class Config:
             "rsync_short_args",
             "one_fs",
         }
-        option_tokens: list[str] = []
-        if "=" in dest_token and dest_token.split("=", 1)[0].lstrip("+") in option_keys:
+        option_tokens: list = []
+        eq_index = _find_unquoted(dest_token, "=")
+        if (
+            eq_index != -1
+            and dest_token[:eq_index].lstrip("+") in option_keys
+        ):
             # No explicit destination; destination defaults to source basename.
             option_tokens = [dest_token, *options]
             dest_raw = ""
         else:
-            dest_raw = dest_token
+            dest_raw = _unquote_value(dest_token)
             option_tokens = options
 
         if is_remote_source(source) and not dest_raw.strip("/ "):
@@ -1303,23 +1411,41 @@ class Config:
         point.dest = _normalize_dest(dest_raw, source)
 
         for token in cls._split_backup_options(option_tokens):
-            if "=" not in token:
+            eq_index = _find_unquoted(token, "=")
+            if eq_index == -1:
                 err(f"invalid backup option '{token}' (expected key=value)")
-            key, value = token.split("=", 1)
-            key = key.lstrip("+")
-            if key == "exclude":
-                point.excludes.extend([p for p in value.split(",") if p])
-            elif key == "include":
-                point.includes.extend([p for p in value.split(",") if p])
+            key = token[:eq_index].lstrip("+")
+            raw_value = token[eq_index + 1 :]
+            if key in ("exclude", "include"):
+                patterns = []
+                for raw_pattern in _split_unquoted_commas(raw_value):
+                    pattern = _unquote_value(raw_pattern)
+                    if pattern:
+                        patterns.append(pattern)
+                if key == "exclude":
+                    point.excludes.extend(patterns)
+                else:
+                    point.includes.extend(patterns)
             elif key == "exclude_file":
-                point.exclude_files.append(value)
+                value = _unquote_value(raw_value)
+                if value:
+                    point.exclude_files.append(value)
             elif key == "include_file":
+                value = _unquote_value(raw_value)
                 if value:
                     point.rsync_args.append(f"--include-from={value}")
             elif key in ("rsync_args", "rsync_long_args", "rsync_short_args"):
-                point.rsync_args.extend(shlex.split(value))
+                try:
+                    point.rsync_args.extend(shlex.split(raw_value))
+                except ValueError as e:
+                    err(f"invalid quoting in backup option '{key}': {e}")
             elif key == "one_fs":
-                if value.strip().lower() in ("1", "yes", "true", "on"):
+                if _unquote_value(raw_value).strip().lower() in (
+                    "1",
+                    "yes",
+                    "true",
+                    "on",
+                ):
                     point.rsync_args.append("-x")
             else:
                 err(f"unknown backup option '{key}'")
