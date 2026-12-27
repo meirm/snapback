@@ -26,6 +26,7 @@ KNOWN_DIRECTIVES = (
     "lockfile", "stop_on_stale_lockfile", "use_lazy_deletes", "sync_first",
     "link_dest", "one_fs", "verbose", "loglevel", "logfile",
     "no_create_root", "stop_on_postexec_error", "allow_local_hooks",
+    "rotate_empty_intervals",
 )
 IGNORED_DIRECTIVES = ("cmd_rm", "cmd_logger", "cmd_du", "cmd_rsnapshot_diff")
 
@@ -192,6 +193,7 @@ class Config:
         one_fs: bool = False,
         cmd_ssh: Optional[str] = None,
         ssh_args: str = "",
+        rotate_empty_intervals: bool = False,
         rsync_short_args: str = "",
         rsync_long_args: str = "",
         verbose: int = 0,
@@ -237,6 +239,9 @@ class Config:
             one_fs: Add -x to rsync (do not cross filesystems)
             cmd_ssh: Path/name of the ssh binary (default: ``ssh``)
             ssh_args: Extra ssh arguments (string, shell-quoted)
+            rotate_empty_intervals: Rotate a higher interval even when the
+                previous interval's oldest slot is missing (default False:
+                skip the rotation so history is not eroded)
             rsync_short_args: rsnapshot-compatible short rsync args
             rsync_long_args: rsnapshot-compatible long rsync args
             verbose: rsnapshot verbose level (0-5)
@@ -281,6 +286,7 @@ class Config:
         self.one_fs = bool(one_fs)
         self.cmd_ssh = cmd_ssh or "ssh"
         self.ssh_args = ssh_args or ""
+        self.rotate_empty_intervals = bool(rotate_empty_intervals)
         self.rsync_short_args = rsync_short_args or ""
         self.rsync_long_args = rsync_long_args or ""
         self.verbose = int(verbose or 0)
@@ -879,6 +885,7 @@ class Config:
             one_fs=settings.get("one_fs", False),
             cmd_ssh=settings.get("cmd_ssh"),
             ssh_args=settings.get("ssh_args", ""),
+            rotate_empty_intervals=settings.get("rotate_empty_intervals", False),
             rsync_short_args=settings.get("rsync_short_args", ""),
             rsync_long_args=settings.get("rsync_long_args", ""),
             verbose=settings.get("verbose", 0),
@@ -1145,6 +1152,10 @@ class Config:
                 parsed["settings"]["link_dest"] = cls._parse_bool(
                     args, err, "link_dest"
                 )
+            elif directive == "rotate_empty_intervals":
+                parsed["settings"]["rotate_empty_intervals"] = cls._parse_bool(
+                    args, err, "rotate_empty_intervals"
+                )
             elif directive == "cmd_ssh":
                 if not args:
                     err("cmd_ssh requires a path")
@@ -1383,6 +1394,9 @@ RSYNC_PARAMS='--max-size=1.5m'
 # Protection against overlapping runs
 #lockfile {home}/.Snapshots/.snapback.lock
 #use_lazy_deletes 1
+# Higher intervals skip rotation when the previous interval has nothing to
+# promote (prevents history erosion if e.g. daily runs without hourly).
+#rotate_empty_intervals 0
 #retries 3
 #retry_wait 5
 #logfile {home}/.Snapshots/snapback.log

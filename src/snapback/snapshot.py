@@ -272,6 +272,29 @@ class SnapshotManager:
         retain = self.config.retain_for(name)
         max_index = retain - 1
 
+        # Higher intervals promote the oldest slot of the previous interval. If
+        # that slot is missing (e.g. `daily` run twice without a new `hourly`),
+        # rotating would retire the oldest slot here and leave slot 0 empty —
+        # eroding history without adding data (rsnapshot issue #141).
+        if index > 0:
+            prev_name = names[index - 1]
+            prev_retain = self.config.retain_for(prev_name)
+            promote_from = self._slot(prev_name, prev_retain - 1)
+            # ``init`` pre-creates empty placeholder slots, so "missing" means
+            # absent or empty, not just a missing directory.
+            has_source = promote_from.is_dir() and any(promote_from.iterdir())
+            if not has_source and not self.config.rotate_empty_intervals:
+                reason = (
+                    f"nothing to promote from {promote_from} (missing or empty); "
+                    f"skipping rotation of '{name}' (run the '{prev_name}' interval "
+                    f"first). Set 'rotate_empty_intervals 1' to rotate anyway."
+                )
+                if dry_run:
+                    log.info(f"DRY RUN: Would skip rotation: {reason}")
+                else:
+                    log.warning(f"Warning: {reason}")
+                return
+
         if dry_run:
             log.info(f"DRY RUN: Would rotate interval '{name}' ({retain} slots)")
 
