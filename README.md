@@ -40,32 +40,32 @@
 
 ## Overview
 
-**snapback** is a snapshot-based backup system written in Python that uses rsync and hard links to create space-efficient, incremental backups with multiple retention policies. It automatically maintains four tiers of snapshots: hourly, daily, weekly, and monthly.
+**snapback** is a snapshot-based backup system written in Python that uses rsync and hard links to create space-efficient, incremental backups with multiple retention policies. By default it maintains four tiers of snapshots — hourly, daily, weekly, and monthly — and the tiers (names and counts) are configurable with `retain` directives.
 
 Unlike traditional backup systems that create full copies of your data, snapback leverages hard links to store only the changed files, dramatically reducing storage requirements while maintaining instant access to every snapshot. All backups are stored as regular directories with human-readable filenames—no proprietary formats, no databases, no compression archives.
 
-The modern Python 3.10+ implementation features comprehensive testing (118 unit tests), proper error handling, and easy installation via pip/uv. Whether you're a developer protecting working directories, a sysadmin managing servers, or a power user running a home NAS, snapback provides a transparent, reliable, and efficient backup solution that Just Works™.
+The modern Python 3.10+ implementation features comprehensive testing (274 unit tests), proper error handling, and easy installation via pip/uv. Whether you're a developer protecting working directories, a sysadmin managing servers, or a power user running a home NAS, snapback provides a transparent, reliable, and efficient backup solution that Just Works™.
 
 ## Why snapback?
 
 - **Space Efficient**: Only changed files consume additional disk space. Unchanged files are hard-linked, typically using just 1.5-3x source size instead of 20-40x for full copies.
 - **Transparent**: All backups are regular directories. Browse them with standard tools, no special software needed.
 - **Simple**: Clean Python implementation, minimal dependencies, easy to understand and customize.
-- **Time-Based Retention**: Four-tier policy (hourly → daily → weekly → monthly) provides both granular recent history and long-term archives.
+- **Time-Based Retention**: Configurable interval policy (hourly → daily → weekly → monthly by default) provides both granular recent history and long-term archives.
 - **No Vendor Lock-in**: Plain directories and files. Your data is always accessible, even without snapback.
 - **Fast Recovery**: No extraction, no decompression. Copy files directly from snapshots.
 
 ## Key Features
 
-- **Four-Tier Retention Policy**
-  - 23 hourly snapshots (hour-0 to hour-23)
-  - 7 daily snapshots (day-0 to day-7)
-  - 4 weekly snapshots (week-0 to week-4)
-  - 12 monthly snapshots (month-0 to month-12)
-  - Total: 46 snapshots covering ~1 year of history
+- **Configurable Retention Policy**
+  - Ordered intervals via `retain <name> <count>`; custom interval names supported
+  - Defaults: 24 hourly slots (hour-0 to hour-23), 8 daily (day-0 to day-7),
+    5 weekly (week-0 to week-4), 13 monthly (month-0 to month-12)
+  - Total: 50 snapshot slots covering ~1 year of history
+  - Slot 0 of each interval is the current one, so 24 hourly slots hold 23 hours of history
 
 - **Space-Efficient Storage**
-  - Hard links via `cp -al` for unchanged files
+  - Hard links via `cp -al` (with a symlink-preserving Python fallback) for unchanged files
   - Only modified files consume additional space
   - Typical storage: 1.5-3x source size (vs 20-40x for full copies)
 
@@ -77,13 +77,22 @@ The modern Python 3.10+ implementation features comprehensive testing (118 unit 
 
 - **Safe Operations**
   - Dry-run mode for testing
-  - Configurable rsync filters (file size, patterns, exclusions)
+  - Lockfile with stale-PID detection prevents overlapping runs
+  - Optional lazy deletes keep the oldest snapshot until the backup succeeds
+  - Configurable rsync filters (file size, patterns, per-source excludes)
   - Non-destructive recovery options
+
+- **Operational Extras**
+  - `snapback configtest` validates configuration without running a backup
+  - Durable timestamped log file via `logfile`
+  - Configurable rsync retries (`retries`, `retry_wait`)
+  - Multiple backup points with explicit destinations (`backup <source> <dest>`)
+  - Non-zero exit codes when a backup or rotation fails
 
 - **Minimal Dependencies**
   - Python 3.10+
   - rsync 3.0+
-  - Standard Unix utilities: cp, mv, find
+  - Standard Unix utilities: cp (optional, used for fast hard-link copies), mv, find
 
 ## Prerequisites
 
@@ -160,7 +169,7 @@ Get up and running in 5 minutes:
 
 ```bash
 # 1. Generate sample configuration
-snapback sampleconfig
+snapback sampleconfig > ~/.snapshotrc
 
 # 2. Edit configuration (set DIRS to directories you want to backup)
 nano ~/.snapshotrc
@@ -440,7 +449,7 @@ snapback requires a configuration file at `~/.snapshotrc` (or custom path via `$
 ### Configuration Variables
 
 ```bash
-# Required: Space-separated list of directories to backup
+# Required (or use `backup` directives): space-separated list of directories to backup
 DIRS="/home/user/Documents /home/user/Projects"
 
 # Required: Base directory for all snapshots
@@ -452,7 +461,7 @@ RSYNC_PARAMS="--max-size=1.5m --exclude=node_modules --exclude=.git"
 
 ### Configuration Options
 
-- **DIRS**: Absolute paths to directories you want to backup. Separate multiple directories with spaces.
+- **DIRS**: Absolute paths to directories you want to backup. Separate multiple directories with spaces. Alternatively define backup points with `backup <source> <dest>` (see below).
 - **TARGETBASE**: Where snapshots are stored. Default: `~/.Snapshots`. Ensure this location has sufficient disk space.
 - **RSYNC_PARAMS**: Optional rsync flags for filtering/customization.
 
@@ -475,7 +484,7 @@ retain month 13
 # Backup points with explicit destinations avoid basename collisions and
 # allow per-source filters. Destinations are relative to the snapshot dir.
 #backup /srv/data/data srv-data/ exclude=*.tmp,*.log rsync_args=--bwlimit=16
-#backup /etc etc/ 
+#backup /etc etc/
 
 # Global rsync filters
 #exclude *.pyc
@@ -502,6 +511,9 @@ retain month 13
 #cmd_cp /bin/cp
 #cmd_rsync /usr/bin/rsync
 ```
+
+After changing `retain` counts or interval names, run `snapback init` again to
+create the new snapshot slots (existing slots are left untouched).
 
 Validate a configuration without running a backup:
 
@@ -565,7 +577,7 @@ Prints a sample configuration file to stdout. To create the configuration file:
 snapback sampleconfig > ~/.snapshotrc
 ```
 
-Or the command will prompt to create it interactively if run without redirection.
+Redirect the output to a file to save the sample configuration.
 
 #### Display Help
 
@@ -585,12 +597,15 @@ snapback hourly
 ```
 
 Creates a new hourly snapshot by:
-1. Rotating existing snapshots (hour-0 → hour-1, hour-1 → hour-2, etc.)
-2. Hard-linking hour-0 to hour-1
-3. Running rsync to update hour-0 with current data
-4. Deleting the oldest snapshot (hour-23)
+1. Retiring the oldest slot (hour-23 is deleted, or moved aside first when
+   `use_lazy_deletes 1` is set)
+2. Shifting the remaining slots up (hour-22 → hour-23, …, hour-0 → hour-1)
+3. Creating hour-0 as a hard-link copy of hour-1 (or an empty directory on the first run)
+4. Running rsync for every backup point to update hour-0 with current data
 
-**Note**: This is the main backup command. Run it via cron every hour.
+**Note**: This is the main backup command. Run it via cron every hour. If rsync
+fails for any backup point, snapback exits non-zero and — with lazy deletes —
+keeps the oldest snapshot instead of deleting it.
 
 #### Rotate to Daily Snapshot
 
@@ -598,7 +613,7 @@ Creates a new hourly snapshot by:
 snapback daily
 ```
 
-Promotes hour-23 to day-0, then rotates daily snapshots. Run once daily at 23:58.
+Rotates the daily interval (retires day-7, shifts day-0 → day-1, …) and promotes hour-23 to day-0. It does not touch the weekly tier. Run once daily at 23:58.
 
 #### Rotate to Weekly Snapshot
 
@@ -606,7 +621,7 @@ Promotes hour-23 to day-0, then rotates daily snapshots. Run once daily at 23:58
 snapback weekly
 ```
 
-Promotes day-7 to week-0, then rotates weekly snapshots. Run once weekly (e.g., Monday at 22:56).
+Rotates the weekly interval (retires week-4, shifts week slots) and moves day-7 to week-0. Run once weekly (e.g., Monday at 22:56) **before** the daily rotation.
 
 #### Rotate to Monthly Snapshot
 
@@ -614,7 +629,29 @@ Promotes day-7 to week-0, then rotates weekly snapshots. Run once weekly (e.g., 
 snapback monthly
 ```
 
-Promotes week-4 to month-0, then rotates monthly snapshots. Run on the 1st of each month (e.g., 01:00).
+Rotates the monthly interval (retires month-12, shifts month slots) and moves week-4 to month-0. Run on the 1st of each month (e.g., 01:00).
+
+#### Rotate Any Configured Interval
+
+```bash
+snapback run alpha
+```
+
+Runs the same rotation/promotion logic for any interval defined with
+`retain <name> <count>` (see [Retention and Backup Directives](#retention-and-backup-directives)).
+The built-in `hourly`, `daily`, `weekly`, and `monthly` commands map onto the
+`hour`, `day`, `week`, and `month` interval names.
+
+#### Validate Configuration
+
+```bash
+snapback configtest
+snapback --config /path/to/config configtest
+```
+
+Parses the configuration, checks intervals, backup points and destination
+collisions, and reports missing binaries (`rsync`, `cp`) or source directories.
+Exits non-zero on error, so it fits into CI or a pre-flight cron step.
 
 #### Dry-Run Mode
 
@@ -814,6 +851,14 @@ Add these entries (find your snapback installation path with `which snapback`):
 
 **Important**: Replace `/usr/local/bin/snapback` with your actual installation path (use `which snapback` to find it).
 
+Overlapping runs are prevented by the lockfile (`<TARGETBASE>/.snapback.lock` by
+default): a second invocation exits non-zero with "another snapback instance is
+already running". A lockfile whose PID is no longer alive is treated as stale and
+replaced automatically (set `stop_on_stale_lockfile 1` to refuse instead).
+
+For logging without shell redirection, set `logfile /var/log/snapback.log` in the
+configuration — every command then appends timestamped lines to that file.
+
 ### Timing Rationale
 
 - **Hourly**: Top of every hour (clean, predictable)
@@ -909,50 +954,69 @@ This opens your configured diff tool showing the differences between your curren
 
 ## How It Works
 
-### Four-Tier Retention System
+### Retention System
 
-snapback maintains 46 snapshots across four tiers with automatic rotation:
+snapback maintains an ordered list of intervals, from most frequent to least
+frequent. With the default configuration that is 50 snapshot slots across four
+intervals (the slot 0 of each tier is the current one):
 
 ```
 ┌─────────────────────────────────────────────────────────┐
-│ HOURLY (23 snapshots)                                   │
+│ HOURLY (24 slots)                                       │
 │ hour-0 → hour-1 → hour-2 → ... → hour-23                │
 │                                         ↓                │
-│ DAILY (7 snapshots)                                      │
+│ DAILY (8 slots)                                          │
 │ day-0 → day-1 → day-2 → ... → day-7                     │
 │                                  ↓                       │
-│ WEEKLY (4 snapshots)                                     │
+│ WEEKLY (5 slots)                                         │
 │ week-0 → week-1 → week-2 → ... → week-4                 │
 │                                    ↓                     │
-│ MONTHLY (12 snapshots)                                   │
+│ MONTHLY (13 slots)                                       │
 │ month-0 → month-1 → month-2 → ... → month-12            │
 │                                          ↓               │
 │                                     [deleted]            │
 └─────────────────────────────────────────────────────────┘
 ```
 
+Intervals and counts are configurable with `retain <name> <count>`; custom
+names get their own `snapback run <name>` command. See
+[Retention and Backup Directives](#retention-and-backup-directives).
+
 ### Rotation Flow
 
-1. **Hourly** (`--hourly`):
-   - hour-23 is deleted
-   - All snapshots shift right (hour-0 → hour-1, hour-1 → hour-2, etc.)
-   - hour-0 is hard-linked from the new hour-1
+Each command rotates only its own interval. Less frequent intervals promote the
+oldest slot of the previous interval by moving it into slot 0 — there is no
+duplicate copy and no cross-tier side effect on unrelated intervals.
+
+1. **Hourly** (`snapback hourly`):
+   - hour-23 is deleted (or moved to `_delete.<pid>.hour-23` with `use_lazy_deletes 1`)
+   - All hourly slots shift up (hour-22 → hour-23, …, hour-0 → hour-1)
+   - hour-0 is created as a hard-link copy of hour-1
    - rsync updates hour-0 with current data
 
-2. **Daily** (`--daily`):
-   - hour-23 is promoted to day-0
+2. **Daily** (`snapback daily`):
    - day-7 is deleted
-   - All daily snapshots shift right
+   - All daily slots shift up (day-6 → day-7, …, day-0 → day-1)
+   - hour-23 is moved to day-0
 
-3. **Weekly** (`--weekly`):
-   - day-7 is promoted to week-0
+3. **Weekly** (`snapback weekly`):
    - week-4 is deleted
-   - All weekly snapshots shift right
+   - All weekly slots shift up (week-3 → week-4, …, week-0 → week-1)
+   - day-7 is moved to week-0
 
-4. **Monthly** (`--monthly`):
-   - week-4 is promoted to month-0
+4. **Monthly** (`snapback monthly`):
    - month-12 is deleted
-   - All monthly snapshots shift right
+   - All monthly slots shift up (month-11 → month-12, …, month-0 → month-1)
+   - week-4 is moved to month-0
+
+Because daily retires day-7 and weekly promotes it, run `weekly` **before**
+`daily` on the same day (the recommended crontab above does: weekly at 22:56,
+daily at 23:58).
+
+With `use_lazy_deletes 1` the oldest slot is moved aside before the backup and
+deleted only after the backup succeeds; a failed backup preserves it and the
+next successful run cleans it up. All backup, rotation and recovery commands
+hold a lockfile, so overlapping cron jobs cannot interleave rotations.
 
 ### Hard Link Magic
 
@@ -980,62 +1044,77 @@ snapback hourly  # (run 23 times over 23 hours)
 
 ### Storage Efficiency
 
-- **Typical usage**: 1.5-3x source data size for 46 snapshots
-- **Full copies**: 46x source data size
+- **Typical usage**: 1.5-3x source data size for 50 snapshot slots
+- **Full copies**: 50x source data size
 - **Savings**: 93-95% reduction in storage requirements
 
 ### rsync Synchronization
 
-Each hourly backup uses rsync with the `--delete` flag:
+Each backup point is synced with rsync and `--delete`. The command snapback
+builds looks like:
 
 ```bash
-rsync -av --delete $RSYNC_PARAMS $RSYNCPARAMS SOURCE/. TARGET/.
+rsync -a -v --delete [local-mode filters] [global filters] [per-source filters] \
+      [RSYNC_PARAMS] SOURCE/ TARGET/
 ```
 
-- Efficiently copies only changed files
-- Removes files from backup that were deleted from source
+- Copies only changed files; unchanged files stay shared via the hard-linked slot
+- Removes files from the snapshot that were deleted from the source
 - Preserves permissions, timestamps, symlinks
-- Supports custom filters via `RSYNC_PARAMS`
+- Applies `.gitignore` + `.git`/snapshot-dir/config exclusions in project-local mode
+- Applies global `exclude`/`include`/`exclude_file` directives plus per-source
+  filters from `backup <source> <dest> exclude=... rsync_args=...`
+- Attempts a failed transfer up to `retries` times (default: 1 attempt), waiting `retry_wait` seconds between attempts
+
+**Destination layout**: each source is stored under its own name
+(`<snapshot>/<source-basename>/`). Use `backup <source> <dest>` when two sources
+share a basename or when you want a custom path such as `host/path/`.
 
 ### Snapshot Limits
 
-- **Maximum snapshots**: 46 total (23h + 7d + 4w + 12m)
-- **Time coverage**: ~1 year of history
+- **Default snapshots**: 50 slots total (24h + 8d + 5w + 13m), configurable via `retain`
+- **Time coverage**: ~1 year of history with the defaults
 - **Tested scale**: ~100,000 files, ~100GB datasets
 - **Directory structure**: All snapshots in `$TARGETBASE`
 
 ## Python Implementation
 
-snapback 2.0 is a complete rewrite in Python 3.10+, replacing the original Bash implementation while maintaining 100% command compatibility and functional behavior.
+snapback 2.0 is a complete rewrite in Python 3.10+, replacing the original Bash implementation while maintaining 100% command compatibility and functional behavior. Existing `DIRS`/`TARGETBASE`/`RSYNC_PARAMS` configurations keep working; the rsnapshot-style directives below are additive.
 
 ### Architecture
 
-The Python implementation consists of seven core modules in `src/snapback/`:
+The Python implementation consists of nine core modules in `src/snapback/`:
 
 - **cli.py** (625 lines) - Command-line interface with argparse
   - Modern subcommand-based CLI (like git, docker)
   - Entry points for `snapback`, `snapls`, `snapdiff` commands
   - Comprehensive help text and error messages
 
-- **config.py** (219 lines) - Configuration management
+- **config.py** - Configuration management
   - Loads and validates `~/.snapshotrc` or custom config paths
-  - Environment variable support (`$SNAPSHOTRC`)
-  - Sample configuration generation
+  - Bash-style variables (`DIRS`, `TARGETBASE`, `RSYNC_PARAMS`) and
+    rsnapshot-style directives (`retain`, `backup`, `exclude`, `lockfile`, …)
+  - Environment variable support (`$SNAPSHOTRC`), `include_conf`, sample generation
 
-- **backup.py** (184 lines) - Backup operations
-  - rsync orchestration for hourly, daily, weekly, monthly backups
-  - Hard link management via `cp -al`
+- **backup.py** - Backup operations
+  - rsync orchestration for any configured interval
+  - Backup points with explicit destinations and per-source filters
+  - Retries, failure tracking and non-zero exit propagation
   - Dry-run mode support
 
-- **snapshot.py** (282 lines) - Snapshot management
-  - Directory initialization and rotation logic
-  - Four-tier retention policy implementation
+- **snapshot.py** - Snapshot management
+  - Generic interval rotation (`retain <name> <count>`), lazy deletion
+  - Hard-link copies via `cp -al` with symlink-preserving Python fallback
   - Snapshot listing and validation
 
-- **recovery.py** (276 lines) - Recovery and tagging
+- **lock.py** - PID lockfile with stale-lock detection
+
+- **log.py** - Logger mirroring output to an optional `logfile`
+
+- **recovery.py** - Recovery and tagging
   - Full recovery (`recover`) and selective recovery (`undel`)
   - Snapshot tagging for preservation
-  - Path deletion from snapshots
+  - Path deletion from snapshots, destination-aware mapping
 
 - **diff.py** - File comparison utilities
   - Integration with vimdiff, meld, or other diff tools
@@ -1050,7 +1129,7 @@ The Python implementation consists of seven core modules in `src/snapback/`:
 ### Benefits of Python Implementation
 
 1. **Better Error Handling**: Clear, informative error messages with proper exception handling
-2. **Comprehensive Testing**: 118 unit tests with pytest, >90% code coverage
+2. **Comprehensive Testing**: 274 unit tests with pytest
 3. **Modern Packaging**: Installable via pip/uv with proper dependency management
 4. **Type Safety**: Python type hints throughout codebase for better IDE support
 5. **Maintainability**: Modular code structure with clear separation of concerns
@@ -1059,13 +1138,15 @@ The Python implementation consists of seven core modules in `src/snapback/`:
 
 ### Testing
 
-The test suite includes 118 comprehensive unit tests covering:
+The test suite includes 274 comprehensive unit tests covering:
 
-- Configuration loading and validation
-- Backup operations and rsync integration
-- Snapshot rotation logic
-- Recovery operations (full and selective)
-- Edge cases and error conditions
+- Configuration loading, directives, validation and `configtest`
+- Backup operations, retries, filters and destination mapping
+- Generic interval rotation, promotion order and lazy deletes
+- Lockfile acquisition, stale detection and CLI integration
+- Hard-link copies with symlink preservation and `cp -al` fallback
+- Recovery operations (full and selective), tags and deletion
+- Edge cases, error conditions and exit codes
 - Command-line interface
 
 Run tests with:
@@ -1232,6 +1313,37 @@ snapback sampleconfig > ~/.snapshotrc
 nano ~/.snapshotrc  # Edit DIRS and TARGETBASE
 ```
 
+### Configuration errors
+
+**Error**: `Error in configuration: ...` (unknown directive, invalid `retain`,
+destination collision, dangerous `TARGETBASE`, …)
+
+**Solutions**:
+- Validate the file directly:
+  ```bash
+  snapback --config ~/.snapshotrc configtest
+  ```
+- Check `retain <name> <count>`: names may contain letters, digits and
+  underscores only, and the count must be at least 1.
+- If two sources share a directory name, give them explicit destinations:
+  `backup /a/data a-data` and `backup /b/data b-data`.
+- Unknown directive lines are rejected on purpose so typos do not get silently
+  ignored; remove or fix the offending line.
+
+### Another instance is already running
+
+**Error**: `Another snapback instance is already running (pid 1234, lock ...)`
+
+**Solutions**:
+- A previous run (usually a slow backup) is still in progress — wait for it to
+  finish.
+- Verify the PID with `ps -p 1234`. If it is a stale lock from a killed process,
+  the next run removes it automatically unless `stop_on_stale_lockfile 1` is set.
+- If `stop_on_stale_lockfile 1` is enabled, remove the lockfile manually once you
+  have confirmed no snapback process is running.
+- `lockfile none` disables locking, but overlapping rotations/backups are then
+  possible — prefer fixing the cause.
+
 ### Permission denied errors
 
 **Error**: `Permission denied` when creating snapshots
@@ -1358,8 +1470,9 @@ Be aware of these current limitations:
 - **Manual crontab setup required**: No automated installation of cron jobs
 - **No built-in snapshot verification**: No integrity checking or corruption detection
 - **No GUI or interactive recovery browsing**: Command-line only
-- **Single-host only**: No remote backup server support (local snapshots only)
-- **No bandwidth throttling**: rsync runs at full speed
+- **Single-host only**: No remote/SSH source support (local snapshots only)
+- **No backup hooks**: No `preexec`/`postexec` or `backup_script`/`backup_exec` equivalents — dump databases to a directory first, then snapshot it
+- **No bandwidth throttling UI**: rsync runs at full speed unless you pass `--bwlimit=…` via `RSYNC_PARAMS` or a backup point's `rsync_args`
 - **No email notifications**: No built-in alerts for failures or completion
 - **Tested scale**: Validated with ~100,000 files and ~100GB datasets
 - **No incremental file-level tracking**: Entire files are updated, not byte-level deltas

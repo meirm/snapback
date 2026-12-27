@@ -42,11 +42,24 @@ TARGETBASE='./.snapback'
 #   --exclude=build/        skip a build directory
 RSYNC_PARAMS=''
 
-# Retention defaults (only set these if you need different rotation):
-# H_SNAPS=23      hourly snapshots kept
-# D_SNAPS=7       daily snapshots kept
-# W_SNAPS=4       weekly snapshots kept
-# M_SNAPS=12      monthly snapshots kept
+# Retention: interval name and number of slots, ordered most -> least frequent.
+# The first interval is the one rsync writes into. Custom names are allowed and
+# get their own command: `snapback run <name>`. After changing these, re-run
+# `snapback init` to create any new slots.
+#retain hour 24
+#retain day 8
+#retain week 5
+#retain month 13
+
+# Storage options
+#use_lazy_deletes 1      move oldest aside; delete only after a successful backup
+#lockfile ./.snapshots/.snapback.lock  # default: <TARGETBASE>/.snapback.lock; `lockfile none` disables
+#retries 3
+#retry_wait 5
+#logfile ./.snapshots/snapback.log
+#cmd_cp /bin/cp          # `cmd_cp none` forces the built-in Python hard-link copy
+
+# Validate this file any time with: snapback configtest
 
 
 # ─────────────────────────────────────────────────────────────────────────────
