@@ -92,6 +92,10 @@ The modern Python 3.10+ implementation features comprehensive testing (274 unit 
   - `snapback sync [dest]` fills a staging `.sync` directory
   - `snapback hourly` then only rotates and promotes `.sync` → hour-0
 
+- **Remote (SSH) Sources**
+  - `backup user@host:/path host/path/` over ssh
+  - `cmd_ssh`, `ssh_args`, `--numeric-ids`, `one_fs` (`-x`)
+
 - **Operational Extras**
   - `snapback configtest` validates configuration without running a backup
   - Durable timestamped log file via `logfile`
@@ -497,6 +501,12 @@ retain month 13
 #backup /srv/data/data srv-data/ exclude=*.tmp,*.log rsync_args=--bwlimit=16
 #backup /etc etc/
 
+# Remote backup points use rsync over ssh. An explicit destination is required.
+#cmd_ssh /usr/bin/ssh
+#ssh_args -p 2222 -i /root/.ssh/backup
+#one_fs 1
+#backup root@files.example.com:/etc/ files.example.com/etc/
+
 # Global rsync filters
 #exclude *.pyc
 #include *.pdf
@@ -562,6 +572,32 @@ Notes:
 - A failed `backup_script` keeps the previous slot-0 data (hard-linked from
   slot 1) and never writes a partial dump.
 - `--dry-run` prints the commands that would run without executing them.
+
+### Remote (SSH) Backups
+
+Remote sources use the standard rsync remote syntax and require an explicit
+destination:
+
+```bash
+cmd_ssh /usr/bin/ssh                 # default: ssh
+ssh_args -p 2222 -i /root/.ssh/backup
+one_fs 1                             # add -x: stay on one filesystem
+
+backup root@files.example.com:/etc/   files.example.com/etc/
+backup user@host:/srv/data            host-srv/data/
+backup rsync://example.com/pub/       example.com/pub/
+```
+
+- `host:/path`, `user@host:/path`, `host::module` and `rsync://…` are treated as
+  remote. Local paths containing a colon must start with `/`, `./` or `../`.
+- Remote points are rejected in project-local mode, and `DIRS` cannot contain
+  remote sources (use `backup <source> <dest>`).
+- All rsync runs pass `--numeric-ids`, so ownership is preserved by uid/gid
+  rather than name mapping (important for remote and root backups).
+- Transient failures are retried per `retries` / `retry_wait`; with
+  `use_lazy_deletes 1` a failed run never deletes the oldest snapshot.
+- `recover` and `undel` are local-only: remote points are skipped with a warning
+  (restore them manually with rsync/scp).
 
 ### Decoupled Sync (`sync_first`)
 
@@ -1565,7 +1601,7 @@ Be aware of these current limitations:
 - **Manual crontab setup required**: No automated installation of cron jobs
 - **No built-in snapshot verification**: No integrity checking or corruption detection
 - **No GUI or interactive recovery browsing**: Command-line only
-- **Single-host only**: No remote/SSH source support (local snapshots only)
+- **Restore is local-only**: `recover`/`undel` skip remote/SSH points (restore them manually with rsync/scp)
 - **No bandwidth throttling UI**: rsync runs at full speed unless you pass `--bwlimit=…` via `RSYNC_PARAMS` or a backup point's `rsync_args`
 - **No email notifications**: No built-in alerts for failures or completion
 - **Tested scale**: Validated with ~100,000 files and ~100GB datasets

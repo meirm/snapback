@@ -72,6 +72,13 @@ RSYNC_PARAMS=''
 # `snapback hourly` only rotates + promotes .sync to hour-0.
 #sync_first 1
 
+# Remote (ssh) backup points require an explicit destination and are rejected
+# in project-local mode.
+#cmd_ssh /usr/bin/ssh
+#ssh_args -p 22 -i /root/.ssh/backup
+#one_fs 1
+#backup root@files.example.com:/etc/ files.example.com/etc/
+
 # Validate this file any time with: snapback configtest
 
 

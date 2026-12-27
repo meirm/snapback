@@ -317,10 +317,8 @@ one_fs 1
 - `utils.py`: `_source_entries` for `find_file_in_snapshots` uses `dest` only;
   no source access needed (already dest-based) — verify.
 - `recovery.py`/`delete_path`: remote sources have no local path to restore
-  into; reject `recover`/`undel` during recovery targets for remote points with
-  a clear error, or restore via rsync back to host? **Decision:** Phase 3 keeps
-  restore local-only; remote points are skipped with a warning on `recover`
-  (document), restore-over-ssh tracked as separate future work.
+  into; `recover`/`undel` skip remote points with a warning (restore-over-ssh
+  remains documented future work); `delete_path` ignores remote points.
 - `README.md`: remote section with ssh key guidance, `dest` requirement,
   unavailable-host behavior (last good snapshot retained; retries + lazy delete).
 
