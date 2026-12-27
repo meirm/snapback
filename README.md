@@ -524,6 +524,10 @@ retain month 13
 # successful backup (protects the oldest copy if rsync fails)
 #use_lazy_deletes 1
 
+# Higher intervals skip rotation when the previous interval's oldest slot is
+# missing/empty (prevents losing history when e.g. daily runs without hourly)
+#rotate_empty_intervals 0
+
 # rsync retry behaviour
 #retries 3
 #retry_wait 5
@@ -845,7 +849,7 @@ keeps the oldest snapshot instead of deleting it.
 snapback daily
 ```
 
-Rotates the daily interval (retires day-7, shifts day-0 → day-1, …) and promotes hour-23 to day-0. It does not touch the weekly tier. Run once daily at 23:58.
+Rotates the daily interval (retires day-7, shifts day-0 → day-1, …) and promotes hour-23 to day-0. It does not touch the weekly tier. Skipped with a warning if hour-23 is missing or empty. Run once daily at 23:58.
 
 #### Rotate to Weekly Snapshot
 
@@ -1288,6 +1292,12 @@ duplicate copy and no cross-tier side effect on unrelated intervals.
 Because daily retires day-7 and weekly promotes it, run `weekly` **before**
 `daily` on the same day (the recommended crontab above does: weekly at 22:56,
 daily at 23:58).
+
+**Rotation guard:** a higher interval only rotates when the previous interval's
+oldest slot actually has content to promote. If it is missing or empty (for
+example `snapback daily` run twice without a new `snapback hourly`), the rotation
+is skipped with a warning instead of retiring `day-7` and leaving `day-0` empty
+(rsnapshot issue #141). Set `rotate_empty_intervals 1` to rotate regardless.
 
 With `use_lazy_deletes 1` the oldest slot is moved aside before the backup and
 deleted only after the backup succeeds; a failed backup preserves it and the
