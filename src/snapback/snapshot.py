@@ -15,6 +15,7 @@ The most frequent interval's slot 0 is (re)created from slot 1 with hard links
 by the backup operation, then updated with rsync.
 """
 
+import errno
 import os
 import shutil
 import subprocess
@@ -79,11 +80,15 @@ class SnapshotManager:
     # Hard-link copies
     # ------------------------------------------------------------------
 
+    def _copy_fallback_allowed(self) -> bool:
+        """True when ``cmd_cp copy`` explicitly allows full file copies."""
+        return str(self.config.cmd_cp or "").strip().lower() == "copy"
+
     def _cp_al_argv(self, src: Path, dst: Path) -> Optional[list[str]]:
         """Return the ``cp -al`` command if it is enabled and available."""
         if self.config.cmd_cp is not None:
             cmd_cp = self.config.cmd_cp
-            if str(cmd_cp).lower() in ("none", "no", "off", "false", ""):
+            if str(cmd_cp).lower() in ("none", "no", "off", "false", "", "copy"):
                 return None
             cp_path = cmd_cp
         else:
@@ -201,7 +206,22 @@ class SnapshotManager:
 
         try:
             os.link(src_file, dst_file, follow_symlinks=False)
-        except (OSError, PermissionError) as e:
+        except OSError as e:
+            link_impossible = e.errno in (
+                errno.EPERM,
+                errno.ENOTSUP,
+                errno.EOPNOTSUPP,
+                errno.EXDEV,
+                errno.EMLINK,
+            )
+            if link_impossible and not self._copy_fallback_allowed():
+                raise OSError(
+                    e.errno,
+                    f"cannot hard link {src_file} -> {dst_file}: {e.strerror}. "
+                    f"The snapshot filesystem must support hard links; move TARGETBASE "
+                    f"to such a filesystem, or set 'cmd_cp copy' to allow full file "
+                    f"copies (no space savings).",
+                ) from e
             log.warning(f"Warning: Could not hard link {src_file}, copying instead: {e}")
             shutil.copy2(src_file, dst_file, follow_symlinks=False)
 

@@ -57,7 +57,7 @@ RSYNC_PARAMS=''
 #retries 3
 #retry_wait 5
 #logfile ./.snapshots/snapback.log
-#cmd_cp /bin/cp          # `cmd_cp none` forces the built-in Python hard-link copy
+#cmd_cp /bin/cp          # `cmd_cp none` = built-in Python hard links; `cmd_cp copy` = allow full copies
 #rotate_empty_intervals 0 # skip higher rotation when nothing to promote (default)
 
 # Use rsync --link-dest for the lowest interval / .sync staging (default: 1).

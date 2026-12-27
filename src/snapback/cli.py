@@ -12,7 +12,7 @@ from pathlib import Path
 from snapback import __version__
 
 from .backup import BackupManager
-from .config import Config, ConfigError
+from .config import Config, ConfigError, is_remote_source
 from .diff import DiffManager
 from .gitignore import ensure_gitignore_entries
 from .lock import LockError, LockFile
@@ -33,6 +33,7 @@ from .utils import (
     format_file_listing,
     get_snapshot_age_description,
     is_internal_snapshot_dir,
+    probe_filesystem,
     sort_snapshots_by_age,
 )
 
@@ -492,6 +493,10 @@ def cmd_init(args: argparse.Namespace) -> int:
             print(f"Error loading configuration: {e}", file=sys.stderr)
             return 1
 
+        ok, _ = _probe_target_filesystem(config)
+        if not ok:
+            return 1
+
         snapshot_manager = SnapshotManager(config)
         print(f"\nInitializing snapshot directory: {config.target_base}")
         snapshot_manager.init_snapshots()
@@ -514,6 +519,10 @@ def cmd_init(args: argparse.Namespace) -> int:
         try:
             config = load_config(args.config)
         except SystemExit:
+            return 1
+
+        ok, _ = _probe_target_filesystem(config)
+        if not ok:
             return 1
 
         snapshot_manager = SnapshotManager(config)
@@ -721,6 +730,63 @@ def cmd_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cp_copy_mode(config: Config) -> bool:
+    """True when ``cmd_cp copy`` explicitly allows full file copies."""
+    return str(config.cmd_cp or "").strip().lower() == "copy"
+
+
+def _cp_cp_binary_check_needed(config: Config) -> bool:
+    """True when ``cmd_cp`` names a cp binary that must exist."""
+    if not config.cmd_cp:
+        return False
+    return str(config.cmd_cp).strip().lower() not in (
+        "none",
+        "no",
+        "off",
+        "false",
+        "copy",
+        "",
+    )
+
+
+def _probe_target_filesystem(config: Config) -> tuple[bool, dict]:
+    """Probe TARGETBASE's filesystem and report problems.
+
+    Returns:
+        (ok, probe dict). ``ok`` is False when the target is unusable.
+    """
+    probe = probe_filesystem(Path(config.target_base))
+    if probe["error"]:
+        print(f"Error: {probe['error']}", file=sys.stderr)
+        return False, probe
+
+    if probe["hardlinks"] is False:
+        message = (
+            f"TARGETBASE filesystem does not support hard links: {probe['directory']}"
+        )
+        if _cp_copy_mode(config):
+            print(
+                f"Warning: {message}; 'cmd_cp copy' is set so snapshots will use "
+                f"full file copies",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"Error: {message}. Use a filesystem that supports hard links, or "
+                f"set 'cmd_cp copy' to allow full file copies (no space savings).",
+                file=sys.stderr,
+            )
+            return False, probe
+
+    if probe["case_sensitive"] is False:
+        print(
+            "Warning: TARGETBASE filesystem is case-insensitive; files differing "
+            "only by case share one directory entry",
+            file=sys.stderr,
+        )
+    return True, probe
+
+
 def cmd_configtest(args: argparse.Namespace) -> int:
     """Validate the configuration file and report problems.
 
@@ -739,9 +805,72 @@ def cmd_configtest(args: argparse.Namespace) -> int:
 
     intervals = ", ".join(f"{name}={count}" for name, count in config.intervals)
     as_json = getattr(args, "json", False) is True
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    missing_sources: list[str] = []
+
+    def fail(message: str) -> None:
+        errors.append(message)
+
+    def warn(message: str) -> None:
+        warnings.append(message)
+
+    probe = probe_filesystem(Path(config.target_base))
+    if probe["error"]:
+        fail(probe["error"])
+    else:
+        if probe["hardlinks"] is False:
+            message = (
+                f"TARGETBASE filesystem does not support hard links: "
+                f"{probe['directory']}"
+            )
+            if _cp_copy_mode(config):
+                warn(
+                    f"{message}; 'cmd_cp copy' is set so snapshots will use full copies"
+                )
+            else:
+                fail(
+                    f"{message}. Use a filesystem that supports hard links, or set "
+                    f"'cmd_cp copy' to allow full file copies (no space savings)."
+                )
+        if probe["case_sensitive"] is False:
+            warn(
+                "TARGETBASE filesystem is case-insensitive; files differing only "
+                "by case share one directory entry"
+            )
+
+    if not shutil.which(config.cmd_rsync):
+        fail(f"rsync binary not found: {config.cmd_rsync}")
+
+    if _cp_cp_binary_check_needed(config):
+        if not shutil.which(config.cmd_cp):
+            fail(f"cp binary not found: {config.cmd_cp}")
+
+    if config.has_remote_points and not shutil.which(config.cmd_ssh):
+        fail(f"ssh binary not found: {config.cmd_ssh}")
+
+    if config.link_dest and config.cmd_cp is not None:
+        warn(
+            "link_dest 1 is set; cmd_cp is ignored for lowest-interval snapshots "
+            "(rsync --link-dest builds them)"
+        )
+    if not config.link_dest:
+        warn(
+            "link_dest 0 uses cp -al hard-link copies; metadata-only changes "
+            "(mode/owner) can propagate into older snapshots"
+        )
+
+    for point in config.iter_sources():
+        if is_remote_source(point.source):
+            continue
+        source = Path(point.source).expanduser()
+        if not source.exists():
+            missing_sources.append(point.source)
+
     if as_json:
         payload = {
-            "ok": True,
+            "ok": not errors,
             "config_path": config.config_path,
             "target_base": config.target_base,
             "intervals": [
@@ -764,10 +893,18 @@ def cmd_configtest(args: argparse.Namespace) -> int:
             "use_lazy_deletes": config.use_lazy_deletes,
             "sync_first": config.sync_first,
             "link_dest": config.link_dest,
+            "filesystem": probe,
+            "errors": errors,
+            "warnings": warnings,
+            "missing_sources": missing_sources,
             "notes": config.compat_notes,
         }
         print(json.dumps(payload, indent=2, sort_keys=True))
-        return 0
+        for message in errors:
+            print(f"Error: {message}", file=sys.stderr)
+        for message in warnings:
+            print(f"Warning: {message}", file=sys.stderr)
+        return 0 if not errors else 1
 
     print(f"Configuration OK: {config.config_path}")
     print(f"  target base: {config.target_base}")
@@ -778,41 +915,24 @@ def cmd_configtest(args: argparse.Namespace) -> int:
         print(f"    {point.source} -> {dest}")
     print(f"  lockfile:    {config.lockfile or 'disabled'}")
     print(f"  lazy delete: {'on' if config.use_lazy_deletes else 'off'}")
+    if not probe["error"]:
+        print(f"  filesystem:  {probe['directory']}")
+        print(
+            f"    writable={'yes' if probe['writable'] else 'no'} "
+            f"hardlinks={'yes' if probe['hardlinks'] else 'no'} "
+            f"case-sensitive={'yes' if probe['case_sensitive'] else 'no'}"
+        )
     for note in config.compat_notes:
         print(f"  note:        {note}")
 
-    if not shutil.which(config.cmd_rsync):
-        print(f"Error: rsync binary not found: {config.cmd_rsync}", file=sys.stderr)
-        return 1
+    for message in errors:
+        print(f"Error: {message}", file=sys.stderr)
+    for message in warnings:
+        print(f"Warning: {message}", file=sys.stderr)
+    for source in missing_sources:
+        print(f"Warning: source directory does not exist yet: {source}")
 
-    if config.cmd_cp and str(config.cmd_cp).lower() not in ("none", "no", "off", "false"):
-        if not shutil.which(config.cmd_cp):
-            print(f"Error: cp binary not found: {config.cmd_cp}", file=sys.stderr)
-            return 1
-
-    if config.has_remote_points and not shutil.which(config.cmd_ssh):
-        print(f"Error: ssh binary not found: {config.cmd_ssh}", file=sys.stderr)
-        return 1
-
-    if config.link_dest and config.cmd_cp is not None:
-        print(
-            "Warning: link_dest 1 is set; cmd_cp is ignored for lowest-interval "
-            "snapshots (rsync --link-dest builds them)",
-            file=sys.stderr,
-        )
-    if not config.link_dest:
-        print(
-            "Warning: link_dest 0 uses cp -al hard-link copies; metadata-only "
-            "changes (mode/owner) can propagate into older snapshots",
-            file=sys.stderr,
-        )
-
-    for point in config.iter_sources():
-        source = Path(point.source).expanduser()
-        if not source.exists():
-            print(f"Warning: source directory does not exist yet: {point.source}")
-
-    return 0
+    return 0 if not errors else 1
 
 
 def cmd_recover(args: argparse.Namespace) -> int:

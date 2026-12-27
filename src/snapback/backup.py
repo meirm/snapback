@@ -11,7 +11,7 @@ from typing import List, Optional
 from .config import BackupPoint, Config, ExecPoint, is_remote_source
 from .log import log
 from .snapshot import SnapshotManager
-from .utils import run_command, safe_rmtree, validate_workspace_path
+from .utils import command_error_details, run_command, safe_rmtree, validate_workspace_path
 
 
 class BackupManager:
@@ -316,8 +316,12 @@ class BackupManager:
                     delete=True,
                     link_dest=link_dest,
                 )
-            except subprocess.CalledProcessError as e:
-                return f"backup_script rsync failed for {point.command}: {e}"
+            except (subprocess.CalledProcessError, OSError) as e:
+                details = command_error_details(e)
+                message = f"backup_script rsync failed for {point.command}: {e}"
+                if details:
+                    message += f" — {details}"
+                return message
             return ""
         finally:
             if tmpdir.exists():
@@ -462,7 +466,10 @@ class BackupManager:
                     link_dest=link_dest_for(point),
                 )
             except (subprocess.CalledProcessError, OSError) as e:
+                details = command_error_details(e)
                 message = f"Error backing up {point.source}: {e}"
+                if details:
+                    message += f" — {details}"
                 log.error(message)
                 self.failures.append(message)
                 continue
@@ -657,14 +664,24 @@ class BackupManager:
 
         # Create slot 0: with link_dest rsync builds it; otherwise hard-link copy
         link_base = None
-        if self.config.link_dest:
-            slot_0.mkdir(parents=True, exist_ok=True)
-            if slot_1.is_dir():
-                link_base = slot_1
-        elif slot_1.exists():
-            self.snapshot_manager.create_hard_link_copy(slot_1, slot_0)
-        else:
-            slot_0.mkdir(parents=True, exist_ok=True)
+        try:
+            if self.config.link_dest:
+                slot_0.mkdir(parents=True, exist_ok=True)
+                if slot_1.is_dir():
+                    link_base = slot_1
+            elif slot_1.exists():
+                self.snapshot_manager.create_hard_link_copy(slot_1, slot_0)
+            else:
+                slot_0.mkdir(parents=True, exist_ok=True)
+        except (OSError, subprocess.CalledProcessError) as e:
+            message = f"Error creating snapshot {slot_0}: {e}"
+            log.error(message)
+            self.failures.append(message)
+            if slot_0.exists():
+                safe_rmtree(slot_0, self.workspace_root)
+            # Keep deferred deletes so the oldest snapshot is not lost
+            self.snapshot_manager.pending_deletes.clear()
+            return
 
         aborted = self._run_points(
             self.config.iter_points(), slot_0, dry_run=False, link_base=link_base

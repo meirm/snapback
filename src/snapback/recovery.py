@@ -10,7 +10,13 @@ from typing import Optional
 from .config import Config, is_remote_source
 from .log import log
 from .snapshot import SnapshotManager
-from .utils import is_internal_snapshot_dir, run_command, safe_rmtree, validate_workspace_path
+from .utils import (
+    command_error_details,
+    is_internal_snapshot_dir,
+    run_command,
+    safe_rmtree,
+    validate_workspace_path,
+)
 
 
 class RecoveryManager:
@@ -114,16 +120,24 @@ class RecoveryManager:
                     cmd.append("--delete")  # Delete files not in snapshot
                 cmd.extend([f"{snapshot_subdir}/", str(source_path)])
                 log.info(f"Running: {' '.join(cmd)}")
-                run_command(
+                result = run_command(
                     cmd,
                     retries=self.config.retries,
                     retry_wait=self.config.retry_wait,
-                    capture_output=False,
+                    capture_output=True,
+                    text=True,
                 )
+                if result.stdout:
+                    log.info(result.stdout.rstrip("\n"))
+                if result.stderr:
+                    log.info(result.stderr.rstrip("\n"))
                 log.info(f"Recovered {source_path} from {snapshot_name}")
-            except subprocess.CalledProcessError as e:
+            except (subprocess.CalledProcessError, OSError) as e:
+                details = command_error_details(e)
+                detail_text = f" rsync reported: {details}" if details else ""
                 raise RuntimeError(
-                    f"Recovery failed for {point.source} (rsync exit {e.returncode}). "
+                    f"Recovery failed for {point.source} (rsync error: {e})."
+                    f"{detail_text} "
                     f"The project may be partially restored; protected paths "
                     f"(.git, ignored files, the snapshot directory, the config) were left intact."
                 ) from e
@@ -191,15 +205,22 @@ class RecoveryManager:
                 cmd.append("--ignore-existing")  # Skip files that already exist
                 cmd.extend([f"{snapshot_subdir}/", str(source_path)])
                 log.info(f"Running: {' '.join(cmd)}")
-                run_command(
+                result = run_command(
                     cmd,
                     retries=self.config.retries,
                     retry_wait=self.config.retry_wait,
-                    capture_output=False,
+                    capture_output=True,
+                    text=True,
                 )
+                if result.stdout:
+                    log.info(result.stdout.rstrip("\n"))
+                if result.stderr:
+                    log.info(result.stderr.rstrip("\n"))
                 log.info(f"Undeleted files to {source_path} from {snapshot_name}")
-            except subprocess.CalledProcessError as e:
-                log.error(f"Error undeleting {point.source}: {e}")
+            except (subprocess.CalledProcessError, OSError) as e:
+                details = command_error_details(e)
+                suffix = f" — {details}" if details else ""
+                log.error(f"Error undeleting {point.source}: {e}{suffix}")
 
     def tag(self, snapshot_name: str, tag_name: str, dry_run: bool = False) -> None:
         """Create a named tag for a snapshot.

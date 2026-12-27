@@ -535,8 +535,9 @@ retain month 13
 # Durable log file (messages are always also printed to stdout/stderr)
 #logfile /var/log/snapback.log
 
-# Path to cp for hard-link copies (default: auto-detect; `cmd_cp none` forces the
-# built-in Python implementation)
+# Path to cp for hard-link copies (default: auto-detect). `cmd_cp none` forces
+# the built-in Python hard-link copy (errors if hard links are unsupported);
+# `cmd_cp copy` allows full file copies on filesystems without hard-link support
 #cmd_cp /bin/cp
 #cmd_rsync /usr/bin/rsync
 
@@ -585,6 +586,21 @@ Notes:
 - A failed `backup_script` keeps the previous slot-0 data (hard-linked from
   slot 1) and never writes a partial dump.
 - `--dry-run` prints the commands that would run without executing them.
+
+### Filesystem requirements
+
+`TARGETBASE` must be writable and support hard links. `configtest` and `init`
+probe it (hard-link probe + case-sensitivity warning); backups also fail loudly
+with an actionable error instead of silently copying whole trees:
+
+- `cmd_cp none` (or auto-detected `cp -al`) uses hard-link copies; if the
+  filesystem rejects `os.link`/`cp -al` the run fails with an error naming the
+  directory (rsnapshot issue #350).
+- `cmd_cp copy` explicitly allows falling back to full file copies on
+  filesystems without hard-link support (e.g. CIFS/exFAT) — snapshots then cost
+  full space per copy.
+- Case-insensitive filesystems (default macOS APFS, some USB formats) only warn:
+  file names differing only by case collide in snapshots.
 
 ### `link_dest` (rsync-native hard links, enabled by default)
 
@@ -898,7 +914,11 @@ snapback --config /path/to/config configtest
 ```
 
 Parses the configuration, checks intervals, backup points and destination
-collisions, and reports missing binaries (`rsync`, `cp`) or source directories.
+collisions, reports missing binaries (`rsync`, `cp`, `ssh`) or source
+directories, and probes the `TARGETBASE` filesystem: it creates and removes a
+tiny probe directory to verify the filesystem is writable, supports hard links
+(an error unless `cmd_cp copy` is set), and to warn when it is case-insensitive.
+`snapback init` runs the same probe before creating the snapshot structure.
 Exits non-zero on error, so it fits into CI or a pre-flight cron step.
 
 #### Dry-Run Mode

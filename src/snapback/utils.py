@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Optional
@@ -21,6 +22,89 @@ INTERNAL_DIRS = {"tmp", ".sync", ".sync.new", ".sync.old"}
 def is_internal_snapshot_dir(name: str) -> bool:
     """Return True for snapback-internal directories under TARGETBASE."""
     return name.startswith("_delete.") or name in INTERNAL_DIRS
+
+
+def command_error_details(exc: BaseException) -> str:
+    """Return captured stdout/stderr text from a failed command, if any."""
+    if not isinstance(exc, subprocess.CalledProcessError):
+        return ""
+    parts = []
+    for attr in ("stderr", "stdout"):
+        value = getattr(exc, attr, None)
+        if not value:
+            continue
+        if isinstance(value, bytes):
+            text = value.decode("utf-8", errors="replace")
+        else:
+            text = str(value)
+        text = text.strip()
+        if text:
+            parts.append(text)
+    return " | ".join(parts)
+
+
+def find_existing_parent(path: Path) -> Path:
+    """Return ``path`` if it exists, otherwise its nearest existing ancestor."""
+    candidate = Path(path)
+    while not candidate.exists() and candidate != candidate.parent:
+        candidate = candidate.parent
+    return candidate
+
+
+def _probe_hardlinks(directory: Path) -> bool:
+    """Return True if ``directory`` supports hard links."""
+    probe_dir = Path(tempfile.mkdtemp(prefix=".snapback-probe-", dir=directory))
+    try:
+        first = probe_dir / "a"
+        second = probe_dir / "b"
+        first.write_text("probe")
+        os.link(first, second)
+        return first.stat().st_ino == second.stat().st_ino
+    except OSError:
+        return False
+    finally:
+        shutil.rmtree(probe_dir, ignore_errors=True)
+
+
+def _probe_case_sensitive(directory: Path) -> bool:
+    """Return True if ``directory`` treats file names case-sensitively."""
+    probe_dir = Path(tempfile.mkdtemp(prefix=".snapback-probe-", dir=directory))
+    try:
+        (probe_dir / "CaseProbe").write_text("probe")
+        return not (probe_dir / "caseprobe").exists()
+    finally:
+        shutil.rmtree(probe_dir, ignore_errors=True)
+
+
+def probe_filesystem(path) -> dict:
+    """Check whether a snapshot target directory supports snapback's needs.
+
+    Probes the directory itself if it exists, otherwise its nearest existing
+    parent (the directory snapback will create).
+
+    Returns:
+        Dict with directory, writable, hardlinks, case_sensitive (bools or None)
+        and error (str or None).
+    """
+    target = find_existing_parent(Path(path))
+    result = {
+        "directory": str(target),
+        "writable": None,
+        "hardlinks": None,
+        "case_sensitive": None,
+        "error": None,
+    }
+    if not target.is_dir():
+        result["error"] = f"not a directory: {target}"
+        return result
+    if not os.access(target, os.W_OK | os.X_OK):
+        result["writable"] = False
+        result["error"] = f"directory is not writable: {target}"
+        return result
+    result["writable"] = True
+    result["hardlinks"] = _probe_hardlinks(target)
+    result["case_sensitive"] = _probe_case_sensitive(target)
+    return result
 
 
 def run_command(
@@ -53,9 +137,11 @@ def run_command(
         except subprocess.CalledProcessError as exc:
             last_error = exc
             if attempt < attempts:
+                details = command_error_details(exc)
+                suffix = f" — {details}" if details else ""
                 log.warning(
                     f"Warning: command failed (attempt {attempt}/{attempts}), "
-                    f"retrying in {retry_wait}s: {' '.join(cmd)}"
+                    f"retrying in {retry_wait}s: {' '.join(cmd)}{suffix}"
                 )
                 if retry_wait:
                     time.sleep(retry_wait)
