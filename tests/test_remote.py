@@ -29,8 +29,10 @@ def _ssh_shim(shim_dir: Path) -> Path:
     path = shim_dir / "fakessh"
     path.write_text(
         """#!/bin/sh
-# Record invocations for assertions
-printf '%s\\n' "$*" >> "$(dirname "$0")/fakessh.log"
+# Record each argument on its own line for assertions
+for arg in "$@"; do
+  printf 'ARG=<%s>\\n' "$arg" >> "$(dirname "$0")/fakessh.log"
+done
 # Skip options, then the host argument, then exec the remote command locally.
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -207,3 +209,38 @@ def test_configtest_accepts_existing_ssh(tmp_path, capsys):
     args = MagicMock()
     args.config = str(config_path)
     assert cmd_configtest(args) == 0
+
+
+def test_ssh_args_with_spaces_are_preserved(tmp_path, real_rsync, monkeypatch):
+    """Regression for rsnapshot #258: quoted ssh_args reach ssh as one argument."""
+    source = tmp_path / "remote-source"
+    source.mkdir()
+    (source / "f.txt").write_text("data")
+    shim_dir = tmp_path / "shims"
+    _ssh_shim(shim_dir)
+    monkeypatch.setenv("PATH", str(shim_dir) + ":/usr/bin:/bin")
+
+    config_path = tmp_path / "snapback.conf"
+    config_path.write_text(
+        f"TARGETBASE='{tmp_path / 'snapshots'}'\n"
+        f"cmd_ssh {shim_dir / 'fakessh'}\n"
+        'ssh_args -p 22 -o "ProxyCommand=ssh -W %h:%p jump"\n'
+        f"backup user@localhost:{source} host/src/\n"
+    )
+    config = Config.load(str(config_path))
+    assert config.ssh_args_list == [
+        "-p",
+        "22",
+        "-o",
+        "ProxyCommand=ssh -W %h:%p jump",
+    ]
+
+    manager = BackupManager(config)
+    cmd = manager.build_rsync_command("user@localhost:/data", tmp_path / "target")
+    assert "-e" in cmd
+    assert "'ProxyCommand=ssh -W %h:%p jump'" in cmd[cmd.index("-e") + 1]
+
+    manager.hourly_backup()
+    assert manager.failures == []
+    log_text = (shim_dir / "fakessh.log").read_text()
+    assert "ARG=<ProxyCommand=ssh -W %h:%p jump>" in log_text

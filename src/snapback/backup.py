@@ -595,7 +595,8 @@ class BackupManager:
             points, staging, dry_run=False, link_base=link_base
         )
         points_failed = aborted or len(self.failures) > failures_before
-        if not aborted:
+        defer_postexec = self.config.postexec_after_lazy_delete and not aborted
+        if not aborted and not defer_postexec:
             self._run_postexec()
 
         # Swap only when the backup points themselves succeeded. A failing
@@ -603,6 +604,8 @@ class BackupManager:
         if points_failed:
             if staging.exists():
                 safe_rmtree(staging, self.workspace_root)
+            if defer_postexec:
+                self._run_postexec()
             return
 
         old = self.base_dir / ".sync.old"
@@ -625,6 +628,8 @@ class BackupManager:
                     pass
             if staging.exists():
                 safe_rmtree(staging, self.workspace_root)
+        if defer_postexec:
+            self._run_postexec()
 
     def _run_lowest_interval(self, name: str, dry_run: bool = False) -> None:
         """Perform rotation + rsync for the most frequent interval."""
@@ -686,7 +691,8 @@ class BackupManager:
         aborted = self._run_points(
             self.config.iter_points(), slot_0, dry_run=False, link_base=link_base
         )
-        if not aborted:
+        defer_postexec = self.config.postexec_after_lazy_delete and not aborted
+        if not aborted and not defer_postexec:
             self._run_postexec()
 
         if self.failures:
@@ -701,6 +707,14 @@ class BackupManager:
             self.snapshot_manager.cleanup_deleted()
             self.snapshot_manager.cleanup_stale_deletes()
             log.info(f"{name} backup completed to {slot_0}")
+
+        if defer_postexec:
+            self._run_postexec()
+            if self.failures:
+                log.error(
+                    f"{name} backup completed with {len(self.failures)} error(s) "
+                    f"(cmd_postexec)"
+                )
 
     # Backwards-compatible entry points
     def hourly_backup(self, dry_run: bool = False) -> None:

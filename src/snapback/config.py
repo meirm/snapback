@@ -26,7 +26,7 @@ KNOWN_DIRECTIVES = (
     "lockfile", "stop_on_stale_lockfile", "use_lazy_deletes", "sync_first",
     "link_dest", "one_fs", "verbose", "loglevel", "logfile",
     "no_create_root", "stop_on_postexec_error", "allow_local_hooks",
-    "rotate_empty_intervals",
+    "rotate_empty_intervals", "filter_file", "postexec_after_lazy_delete",
 )
 IGNORED_DIRECTIVES = ("cmd_rm", "cmd_logger", "cmd_du", "cmd_rsnapshot_diff")
 
@@ -239,6 +239,11 @@ def _split_unquoted_commas(text: str) -> list:
     return parts
 
 
+def _is_special_logfile(value: str) -> bool:
+    """True for logfile values that mean a standard stream (no file mirroring)."""
+    return str(value).strip() in ("-", "/dev/stdout", "/dev/stderr")
+
+
 def _unquote_value(raw: str) -> str:
     """Unquote a single raw token/value, preserving spaces inside quotes."""
     try:
@@ -293,6 +298,8 @@ class Config:
         cmd_ssh: Optional[str] = None,
         ssh_args: str = "",
         rotate_empty_intervals: bool = False,
+        filter_files: Optional[List[str]] = None,
+        postexec_after_lazy_delete: bool = False,
         rsync_short_args: str = "",
         rsync_long_args: str = "",
         verbose: int = 0,
@@ -341,6 +348,9 @@ class Config:
             rotate_empty_intervals: Rotate a higher interval even when the
                 previous interval's oldest slot is missing (default False:
                 skip the rotation so history is not eroded)
+            filter_files: rsync merge-filter files (--filter=merge <path>)
+            postexec_after_lazy_delete: Run cmd_postexec after lazy-delete
+                cleanup (and after the sync swap) instead of before
             rsync_short_args: rsnapshot-compatible short rsync args
             rsync_long_args: rsnapshot-compatible long rsync args
             verbose: rsnapshot verbose level (0-5)
@@ -349,7 +359,12 @@ class Config:
                 True; set False to use cp -al hard-link copies instead)
             compat_notes: Notes about accepted/ignored rsnapshot directives
         """
-        self.target_base = os.path.expanduser(targetbase)  # Use target_base for consistency
+        expanded_target = os.path.expanduser(targetbase)
+        if expanded_target.startswith("/") and not expanded_target.rstrip("/"):
+            expanded_target = "/"
+        else:
+            expanded_target = expanded_target.rstrip("/") or expanded_target
+        self.target_base = expanded_target  # normalized (no trailing slash)
         self.rsync_params = rsync_params
         self.config_path = config_path
         self.is_local = is_local
@@ -386,6 +401,8 @@ class Config:
         self.cmd_ssh = cmd_ssh or "ssh"
         self.ssh_args = ssh_args or ""
         self.rotate_empty_intervals = bool(rotate_empty_intervals)
+        self.filter_files = list(filter_files or [])
+        self.postexec_after_lazy_delete = bool(postexec_after_lazy_delete)
         self.rsync_short_args = rsync_short_args or ""
         self.rsync_long_args = rsync_long_args or ""
         self.verbose = int(verbose or 0)
@@ -577,6 +594,8 @@ class Config:
                 for label, value in (("lockfile", self.lockfile), ("logfile", self.logfile)):
                     if not value:
                         continue
+                    if label == "logfile" and _is_special_logfile(value):
+                        continue
                     path = Path(value)
                     if not path.is_absolute():
                         path = (workspace_root / path).resolve()
@@ -605,7 +624,11 @@ class Config:
                 raise ConfigError(
                     f"lockfile must be a full path in global mode: {self.lockfile}"
                 )
-            if self.logfile and not os.path.isabs(self.logfile):
+            if (
+                self.logfile
+                and not os.path.isabs(self.logfile)
+                and not _is_special_logfile(self.logfile)
+            ):
                 raise ConfigError(
                     f"logfile must be a full path in global mode: {self.logfile}"
                 )
@@ -794,6 +817,8 @@ class Config:
             args.append(f"--include-from={path}")
         for path in self.exclude_files:
             args.append(f"--exclude-from={path}")
+        for path in self.filter_files:
+            args.append(f"--filter=merge {path}")
         return args
 
     def recovery_protection(self, snapshot_root: Path) -> list[str]:
@@ -985,6 +1010,10 @@ class Config:
             cmd_ssh=settings.get("cmd_ssh"),
             ssh_args=settings.get("ssh_args", ""),
             rotate_empty_intervals=settings.get("rotate_empty_intervals", False),
+            filter_files=parsed["filter_files"],
+            postexec_after_lazy_delete=settings.get(
+                "postexec_after_lazy_delete", False
+            ),
             rsync_short_args=settings.get("rsync_short_args", ""),
             rsync_long_args=settings.get("rsync_long_args", ""),
             verbose=settings.get("verbose", 0),
@@ -1042,6 +1071,7 @@ class Config:
             "includes": [],
             "exclude_files": [],
             "include_files": [],
+            "filter_files": [],
             "settings": {},
             "notes": [],
         }
@@ -1218,6 +1248,12 @@ class Config:
                 if not args:
                     err("include_file requires a path")
                 parsed["include_files"].extend(args)
+            elif directive == "filter_file":
+                if not args:
+                    err("filter_file requires a path")
+                parsed["filter_files"].extend(
+                    _unquote_value(token) for token in args
+                )
             elif directive == "lockfile":
                 if not args:
                     err("lockfile requires a path or 'none'")
@@ -1278,6 +1314,10 @@ class Config:
             elif directive == "rotate_empty_intervals":
                 parsed["settings"]["rotate_empty_intervals"] = cls._parse_bool(
                     args, err, "rotate_empty_intervals"
+                )
+            elif directive == "postexec_after_lazy_delete":
+                parsed["settings"]["postexec_after_lazy_delete"] = cls._parse_bool(
+                    args, err, "postexec_after_lazy_delete"
                 )
             elif directive == "cmd_ssh":
                 if not args:
@@ -1356,6 +1396,7 @@ class Config:
                     parsed["includes"].extend(sub["includes"])
                     parsed["exclude_files"].extend(sub["exclude_files"])
                     parsed["include_files"].extend(sub["include_files"])
+                    parsed["filter_files"].extend(sub["filter_files"])
                     parsed["settings"].update(sub["settings"])
                     parsed["notes"].extend(sub["notes"])
             else:
@@ -1558,12 +1599,19 @@ RSYNC_PARAMS='--max-size=1.5m'
 # Protection against overlapping runs
 #lockfile {home}/.Snapshots/.snapback.lock
 #use_lazy_deletes 1
+# Run cmd_postexec after lazy-delete cleanup / sync swap so it sees freed space
+#postexec_after_lazy_delete 1
 # Higher intervals skip rotation when the previous interval has nothing to
 # promote (prevents history erosion if e.g. daily runs without hourly).
 #rotate_empty_intervals 0
 #retries 3
 #retry_wait 5
 #logfile {home}/.Snapshots/snapback.log
+# Special stream values are accepted (no duplicate/timestamped mirroring):
+#logfile /dev/stdout
+
+# Extra rsync merge-filter file (passed as --filter=merge <path>)
+#filter_file /etc/snapback.filter
 
 # Hooks and command backup points (run around the lowest-interval backup).
 # In project-local mode these are disabled unless 'allow_local_hooks 1' is set.

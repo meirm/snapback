@@ -5,6 +5,7 @@ Messages go to stdout (informational/warnings) or stderr (errors). When a
 timestamp, which lets cron jobs keep a durable record of what happened.
 """
 
+import os
 import sys
 import time
 from pathlib import Path
@@ -42,8 +43,27 @@ class Logger:
         self.quiet = quiet
         self.level = int(level or 0)
 
-    def _write_file(self, message: str) -> None:
+    def _same_as_stream(self, stream) -> bool:
+        """True if the log file is the same target as ``stream``."""
         if not self.log_file:
+            return False
+        name = str(self.log_file).strip()
+        if name in ("-", "/dev/stdout", "/dev/stderr"):
+            return True
+        try:
+            file_stat = os.stat(self.log_file)
+            stream_stat = os.fstat(stream.fileno())
+        except (OSError, ValueError, AttributeError):
+            return False
+        return (file_stat.st_dev, file_stat.st_ino) == (
+            stream_stat.st_dev,
+            stream_stat.st_ino,
+        )
+
+    def _write_file(self, message: str, stream=None) -> None:
+        if not self.log_file:
+            return
+        if stream is not None and self._same_as_stream(stream):
             return
         try:
             self.log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -56,10 +76,10 @@ class Logger:
 
     def _emit(self, message: str, stream, quietable: bool = True) -> None:
         if quietable and self.quiet and stream is not sys.stderr:
-            self._write_file(message)
+            self._write_file(message, stream)
             return
         print(message, file=stream)
-        self._write_file(message)
+        self._write_file(message, stream)
 
     def info(self, message: str) -> None:
         """Log an informational message (stdout + log file)."""

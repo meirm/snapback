@@ -540,8 +540,17 @@ retain month 13
 #retries 3
 #retry_wait 5
 
-# Durable log file (messages are always also printed to stdout/stderr)
+# Durable log file (messages are always also printed to stdout/stderr).
+# Special values /dev/stdout, /dev/stderr and - write only to that stream
+# (no duplicate/timestamped mirroring).
 #logfile /var/log/snapback.log
+
+# Extra rsync merge-filter file (passed as --filter=merge <path>)
+#filter_file /etc/snapback.filter
+
+# Run cmd_postexec after lazy-delete cleanup and after the sync swap so it sees
+# freed space / the promoted snapshot (default 0: run before cleanup)
+#postexec_after_lazy_delete 1
 
 # Path to cp for hard-link copies (default: auto-detect). `cmd_cp none` forces
 # the built-in Python hard-link copy (errors if hard links are unsupported);
@@ -658,13 +667,13 @@ snapback --config /etc/rsnapshot.conf hourly
 | `retain <name> <count>` / `interval` | native |
 | `backup <src> <dest> [opts]` | native, incl. comma-separated `exclude=a,exclude=b` and `+rsync_long_args=…` |
 | `backup_script` / `backup_exec` | native, incl. `optional` / `required` |
-| `exclude` / `include` / `exclude_file` / `include_file` | native |
+| `exclude` / `include` / `exclude_file` / `include_file` / `filter_file` | native (`filter_file` passes rsync `--filter=merge <path>`) |
 | `cmd_cp` / `cmd_rsync` / `cmd_ssh` / `ssh_args` | native |
 | `rsync_short_args` / `rsync_long_args` | native (appended to the rsync command) |
 | `rsync_numtries` / `rsync_wait_between_tries` | aliases for `retries` / `retry_wait` |
 | `lockfile` / `stop_on_stale_lockfile` / `use_lazy_deletes` | native |
 | `sync_first` / `link_dest` / `one_fs` | native (note: snapback defaults `link_dest` to `1`) |
-| `cmd_preexec` / `cmd_postexec` / `stop_on_postexec_error` | native |
+| `cmd_preexec` / `cmd_postexec` / `stop_on_postexec_error` | native (`postexec_after_lazy_delete 1` runs postexec after lazy-delete cleanup / sync swap) |
 | `verbose` / `loglevel` / `logfile` | parsed (`logfile` is used; levels documented below) |
 | `include_conf` | native (file or directory of `*.conf` drop-ins, dotfiles skipped, sorted order; later `retain` overrides earlier ones) |
 | `config_version` | accepted and reported by `configtest` |

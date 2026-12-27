@@ -59,6 +59,8 @@ RSYNC_PARAMS=''
 #logfile ./.snapshots/snapback.log
 #cmd_cp /bin/cp          # `cmd_cp none` = built-in Python hard links; `cmd_cp copy` = allow full copies
 #rotate_empty_intervals 0 # skip higher rotation when nothing to promote (default)
+#filter_file /etc/snapback.filter  # rsync merge-filter file (--filter=merge <path>)
+#postexec_after_lazy_delete 1      # run cmd_postexec after lazy-delete cleanup / sync swap
 
 # Use rsync --link-dest for the lowest interval / .sync staging (default: 1).
 # Set to 0 to use cp -al hard-link copies instead; cp -al shares inodes so
