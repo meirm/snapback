@@ -45,7 +45,7 @@
 
 Unlike traditional backup systems that create full copies of your data, snapback leverages hard links to store only the changed files, dramatically reducing storage requirements while maintaining instant access to every snapshot. All backups are stored as regular directories with human-readable filenames—no proprietary formats, no databases, no compression archives.
 
-The modern Python 3.10+ implementation features comprehensive testing (408 tests, including a real-binary integration lane), proper error handling, and easy installation via pip/uv. Whether you're a developer protecting working directories, a sysadmin managing servers, or a power user running a home NAS, snapback provides a transparent, reliable, and efficient backup solution that Just Works™.
+The modern Python 3.10+ implementation features comprehensive testing (439 tests, including a real-binary integration lane), proper error handling, and easy installation via pip/uv. Whether you're a developer protecting working directories, a sysadmin managing servers, or a power user running a home NAS, snapback provides a transparent, reliable, and efficient backup solution that Just Works™.
 
 ## Why snapback?
 
@@ -1465,7 +1465,7 @@ The Python implementation consists of ten core modules in `src/snapback/`:
 ### Benefits of Python Implementation
 
 1. **Better Error Handling**: Clear, informative error messages with proper exception handling
-2. **Comprehensive Testing**: 408 tests with pytest, including real-binary integration tests
+2. **Comprehensive Testing**: 439 tests with pytest, including real-binary integration tests
 3. **Modern Packaging**: Installable via pip/uv with proper dependency management
 4. **Type Safety**: Python type hints throughout codebase for better IDE support
 5. **Maintainability**: Modular code structure with clear separation of concerns
@@ -1474,7 +1474,7 @@ The Python implementation consists of ten core modules in `src/snapback/`:
 
 ### Testing
 
-The test suite includes 408 tests (unit + integration) covering:
+The test suite includes 439 tests (unit + integration) covering:
 
 - Configuration loading, directives, validation and `configtest`
 - `sync_first` staging, promotion and failure handling
@@ -1592,7 +1592,7 @@ unique restore/project-local features. All changes are additive; existing
 - **Operations**: `snapback configtest` (and `--json`), `logfile`, rsync
   retries (`retries`/`retry_wait`), `snapback du`, `snapback report`,
   `snapback diff-snapshots`, global `-v/-V/-D/-q` flags.
-- **Testing**: 408 tests including an `integration` lane running real
+- **Testing**: 439 tests including an `integration` lane running real
   `rsync`/`cp` on Linux and macOS CI.
 
 ### Version 2.2.1 Fixes
@@ -1614,6 +1614,25 @@ Data-safety and diagnostics release (see `release_notes_v2.2.1.md` and
   failures are caught cleanly; `configtest`/`init` probe `TARGETBASE` for
   writability, hard-link support and case sensitivity; new `cmd_cp copy` allows
   full copies on filesystems without hard links.
+
+### Version 2.3.0 Additions
+
+Completes the rsnapshot triage plan (see `release_notes_v2.3.0.md`):
+
+- **Quoted per-point options** (rsnapshot #327): `rsync_args=--exclude="foo bar"`
+  and `+rsync_long_args="--rsync-path=sudo rsync"` keep quoted spaces as one
+  rsync argument; repeated keys accumulate; commas split only outside quotes.
+- **`include_conf` overrides & directories** (rsnapshot #330, PR #151): later
+  `retain` overrides earlier counts (noted by `configtest`); `include_conf` can
+  point at a directory of drop-in files parsed in sorted order.
+- **`filter_file <path>`** (rsnapshot PR #16): rsync `--filter=merge <path>`.
+- **`postexec_after_lazy_delete 1`** (rsnapshot #99): run `cmd_postexec` after
+  lazy-delete cleanup and after the sync swap.
+- **Stream logfiles** (rsnapshot #324): `logfile /dev/stdout`, `/dev/stderr`
+  and `-` print once without duplicate/timestamped mirroring.
+- **Path normalisation** (rsnapshot #333): trailing slashes stripped from
+  `TARGETBASE`; quoted `ssh_args` regression coverage (#258).
+- **Testing**: 439 tests (431 unit + 8 real-binary integration).
 
 ## Container Testing
 

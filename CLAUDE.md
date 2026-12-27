@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **snapback** is a snapshot-based backup system written in Python 3.10+ that uses rsync and hard links to create space-efficient, incremental backups with multiple retention policies (hourly, daily, weekly, monthly).
 
-Version 2.2.1 fixes data-safety issues from the rsnapshot triage (link_dest default, atomic sync, rotation guard, diagnostics/fs probe, cmd_cp copy). Version 2.2 added rsnapshot parity (generic `retain` intervals, lockfile, lazy deletes, hooks, sync_first, remote/ssh, link_dest, rsnapshot config compatibility, `du`/`report`, `configtest`, verbosity flags) on top of the 2.0 Python rewrite. The Python implementation features comprehensive testing (408 tests including a real-binaries integration lane), proper error handling, and modern packaging via pip/uv.
+Version 2.3.0 completes the rsnapshot triage (quoted per-point options, include_conf overrides/dirs, filter_file, postexec_after_lazy_delete, stream logfiles, TARGETBASE normalisation). Version 2.2.1 fixed data-safety issues from the rsnapshot triage (link_dest default, atomic sync, rotation guard, diagnostics/fs probe, cmd_cp copy). Version 2.2 added rsnapshot parity (generic `retain` intervals, lockfile, lazy deletes, hooks, sync_first, remote/ssh, link_dest, rsnapshot config compatibility, `du`/`report`, `configtest`, verbosity flags) on top of the 2.0 Python rewrite. The Python implementation features comprehensive testing (439 tests including a real-binaries integration lane), proper error handling, and modern packaging via pip/uv.
 
 ## Core Architecture
 
@@ -197,7 +197,7 @@ Find installation path with: `which snapback`
 
 ### Testing
 
-The project has comprehensive test coverage (408 tests):
+The project has comprehensive test coverage (439 tests):
 
 ```bash
 # Run all tests

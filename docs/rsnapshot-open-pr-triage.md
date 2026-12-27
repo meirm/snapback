@@ -5,10 +5,12 @@
 `github.com/rsnapshot/rsnapshot`, checked against snapback 2.2.0
 (`master` at `8837147`).
 
-**Implementation status:** WP1–WP4 implemented in **2.2.1** (commits
-`b936917` link_dest default, `a00b40c` atomic sync, `0e903ca`/`77f69b6` rotation
-guard, `a2909f7` diagnostics/fs probe/cmd_cp copy). WP5–WP7 remain planned for
-2.3.0.
+**Implementation status:** all work packages implemented.
+WP1–WP4 in **2.2.1** (`b936917` link_dest default, `a00b40c` atomic sync,
+`0e903ca`/`77f69b6` rotation guard, `a2909f7` diagnostics/fs probe/cmd_cp copy).
+WP5–WP7 in **2.3.0** (`f7bc387` quoted per-point options, `cd6c027` include_conf
+overrides/dirs, `815fa11` TARGETBASE/logfile streams/filter_file/postexec
+ordering).
 
 **Question answered:** *Do we share the same bugs?* — Yes for 7 items (2 of them
 data/behaviour-affecting in default configurations), partially for 2, and no for
@@ -299,10 +301,10 @@ directory include loads all files deterministically.
 | WP2 | #42 partial `sync` staging | P0 | ½ d | 2.2.1 — **done** (`a00b40c`) |
 | WP3 | #141 destructive repeated rotation | P0 | ½ d | 2.2.1 — **done** (`0e903ca`, `77f69b6`) |
 | WP4 | #377/#350/#316 diagnostics + fs probe + failure handling | P1 | 1 d | 2.2.1 — **done** (`a2909f7`) |
-| WP5 | #327 per-point quoting | P1 | ½ d | 2.3.0 — pending |
-| WP6 | #330/#151 include_conf overrides + dirs | P2 | ½ d | 2.3.0 — pending |
-| WP7 | #333/#324/#16/#258/#99 small parity fixes | P2 | ½ d | 2.3.0 — pending |
-| WP8 | docs + release | P2 | ½ d | 2.2.1 done; 2.3.0 pending |
+| WP5 | #327 per-point quoting | P1 | ½ d | 2.3.0 — **done** (`f7bc387`) |
+| WP6 | #330/#151 include_conf overrides + dirs | P2 | ½ d | 2.3.0 — **done** (`cd6c027`) |
+| WP7 | #333/#324/#16/#258/#99 small parity fixes | P2 | ½ d | 2.3.0 — **done** (`815fa11`) |
+| WP8 | docs + release | P2 | ½ d | **done** (2.2.1 + 2.3.0) |
 
 **Total:** ~4½–5 focused days. WP1–WP3 are the ones that can lose or corrupt
 data today and should go first.

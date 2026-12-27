@@ -11,7 +11,7 @@ try:
     __version__ = version("snapback")
 except Exception:
     # Fallback for development/editable installs where metadata might not be available
-    __version__ = "2.2.1"
+    __version__ = "2.3.0"
 
 __all__ = ["Config", "SnapshotManager", "BackupManager", "RecoveryManager"]
 
