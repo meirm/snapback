@@ -708,8 +708,12 @@ Behaviour:
   `.sync` to `hour-0`, then the next `sync` re-seeds inode sharing.
 - `cmd_preexec`, `cmd_postexec`, `backup_exec` and `backup_script` run during
   `snapback sync`, not during `snapback hourly`.
-- A failed rsync leaves `.sync` with the previous content for the affected
-  point and exits non-zero; `hourly` still promotes what was synced last.
+- `snapback sync` is staged in `.sync.new` and swapped into `.sync` only after
+  every backup point succeeds. A failed sync discards `.sync.new`, keeps the
+  previous `.sync` untouched and exits non-zero, so `hourly` can only ever
+  promote a fully successful sync (rsnapshot issue #42).
+- If `.sync` does not exist yet (first run after a failed sync), `hourly`
+  refuses to rotate until a sync succeeds.
 - `.sync` is an internal directory: it is ignored by `list`, `du`, `snapls` and
   `recover`/`undel` reject it as a snapshot name.
 

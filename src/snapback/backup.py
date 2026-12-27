@@ -532,64 +532,92 @@ class BackupManager:
                 )
             return
 
-        if self.config.link_dest:
-            self._sync_with_link_dest(points, sync_dir)
-        else:
-            # Seed .sync from the current snapshot so unchanged files stay hard-linked
-            if not sync_dir.exists():
-                source_snapshot = self.base_dir / f"{self.config.lowest_interval}-0"
-                if source_snapshot.is_dir() and any(source_snapshot.iterdir()):
-                    log.info(f"Seeding {sync_dir} from {source_snapshot}")
-                    self.snapshot_manager.create_hard_link_copy(
-                        source_snapshot, sync_dir
-                    )
-                else:
-                    sync_dir.mkdir(parents=True, exist_ok=True)
-
-            aborted = self._run_points(points, sync_dir, dry_run=False)
-            if not aborted:
-                self._run_postexec()
+        self._sync_staged(points, sync_dir)
 
         if self.failures:
             log.error(f"sync completed with {len(self.failures)} error(s)")
         else:
             log.info(f"sync completed to {sync_dir}")
 
-    def _sync_with_link_dest(self, points: list, sync_dir: Path) -> None:
-        """Sync into a staging dir using rsync --link-dest, then swap it in."""
+    def _sync_staged(self, points: list, sync_dir: Path) -> None:
+        """Build the synced content in ``.sync.new`` and swap it in on success.
+
+        A failed sync discards the staging directory, so ``.sync`` always holds
+        the last fully successful sync (rsnapshot issue #42).
+
+        - With ``link_dest``: rsync builds ``.sync.new`` using ``--link-dest``
+          from ``.sync`` (or the lowest snapshot when ``.sync`` is absent).
+        - Without ``link_dest``: ``.sync.new`` is seeded as a hard-link copy of
+          ``.sync`` (or the lowest snapshot), then rsynced in place.
+        """
         staging = self.base_dir / ".sync.new"
         if staging.exists():
             safe_rmtree(staging, self.workspace_root)
 
-        link_base = None
-        if sync_dir.is_dir():
-            link_base = sync_dir
-        else:
-            source_snapshot = self.base_dir / f"{self.config.lowest_interval}-0"
-            if source_snapshot.is_dir():
-                link_base = source_snapshot
+        source_snapshot = self.base_dir / f"{self.config.lowest_interval}-0"
+        link_base: Optional[Path] = None
 
-        staging.mkdir(parents=True, exist_ok=True)
+        try:
+            if self.config.link_dest:
+                if sync_dir.is_dir():
+                    link_base = sync_dir
+                elif source_snapshot.is_dir():
+                    link_base = source_snapshot
+                staging.mkdir(parents=True, exist_ok=True)
+            else:
+                seed = None
+                if sync_dir.is_dir() and any(sync_dir.iterdir()):
+                    seed = sync_dir
+                elif source_snapshot.is_dir() and any(source_snapshot.iterdir()):
+                    seed = source_snapshot
+                if seed is not None:
+                    log.info(f"Seeding {staging} from {seed}")
+                    self.snapshot_manager.create_hard_link_copy(seed, staging)
+                else:
+                    staging.mkdir(parents=True, exist_ok=True)
+        except (OSError, subprocess.CalledProcessError) as e:
+            message = f"Error preparing sync staging directory {staging}: {e}"
+            log.error(message)
+            self.failures.append(message)
+            if staging.exists():
+                safe_rmtree(staging, self.workspace_root)
+            return
+
+        failures_before = len(self.failures)
         aborted = self._run_points(
             points, staging, dry_run=False, link_base=link_base
         )
+        points_failed = aborted or len(self.failures) > failures_before
         if not aborted:
             self._run_postexec()
 
-        if self.failures:
-            # Keep the previous .sync intact, discard the partial staging dir
+        # Swap only when the backup points themselves succeeded. A failing
+        # postexec still affects the exit code but must not throw away synced data.
+        if points_failed:
             if staging.exists():
                 safe_rmtree(staging, self.workspace_root)
             return
 
         old = self.base_dir / ".sync.old"
-        if old.exists():
-            safe_rmtree(old, self.workspace_root)
-        if sync_dir.exists():
-            sync_dir.rename(old)
-        staging.rename(sync_dir)
-        if old.exists():
-            safe_rmtree(old, self.workspace_root)
+        try:
+            if old.exists():
+                safe_rmtree(old, self.workspace_root)
+            if sync_dir.exists():
+                sync_dir.rename(old)
+            staging.rename(sync_dir)
+            if old.exists():
+                safe_rmtree(old, self.workspace_root)
+        except OSError as e:
+            message = f"Error swapping sync staging into place: {e}"
+            log.error(message)
+            self.failures.append(message)
+            if old.exists() and not sync_dir.exists():
+                try:
+                    old.rename(sync_dir)
+                except OSError:
+                    pass
+            if staging.exists():
+                safe_rmtree(staging, self.workspace_root)
 
     def _run_lowest_interval(self, name: str, dry_run: bool = False) -> None:
         """Perform rotation + rsync for the most frequent interval."""

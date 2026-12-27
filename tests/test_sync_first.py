@@ -351,3 +351,118 @@ def test_main_sync_command(tmp_path, real_rsync, capsys, monkeypatch):
     )
     assert main() == 0
     assert (tmp_path / "snapshots" / ".sync" / "source" / "keep.txt").exists()
+
+
+def _partial_fail_shim(tmp_path: Path) -> Path:
+    """A fake rsync that damages the target then fails mid-transfer."""
+    shim = tmp_path / "partial-rsync"
+    shim.write_text(
+        """#!/bin/sh
+prev=""
+last=""
+for a in "$@"; do prev="$last"; last="$a"; done
+# prev = source, last = target (rsync ... source/ target)
+rm -f "$last/keep.txt" 2>/dev/null
+echo "partial" > "$last/partial.txt" 2>/dev/null
+echo "rsync: simulated mid-transfer failure" >&2
+exit 23
+"""
+    )
+    shim.chmod(0o755)
+    return shim
+
+
+@pytest.mark.parametrize("link_dest_mode", ["1", "0"])
+def test_failed_sync_never_leaves_partial_staging_in_use(tmp_path, real_rsync, link_dest_mode):
+    """rsnapshot #42: a partly-written sync must not replace the last good .sync."""
+    config_path, source = _project(
+        tmp_path, f"sync_first 1\nlink_dest {link_dest_mode}\n"
+    )
+    config = Config.load(str(config_path))
+    manager = BackupManager(config)
+    manager.sync()
+    sync_dir = tmp_path / "snapshots" / ".sync"
+    assert (sync_dir / "source" / "keep.txt").read_text() == "keep"
+    assert (sync_dir / "source" / "change.txt").read_text() == "v1"
+
+    # Source changes; rsync now damages its target and fails mid-transfer
+    (source / "change.txt").write_text("v2-longer-content")
+    config.cmd_rsync = str(_partial_fail_shim(tmp_path))
+    manager.sync()
+
+    assert manager.failures
+    # previously synced .sync is untouched: no deleted file, no partial file
+    assert (sync_dir / "source" / "keep.txt").read_text() == "keep"
+    assert (sync_dir / "source" / "change.txt").read_text() == "v1"
+    assert not (sync_dir / "source" / "partial.txt").exists()
+    assert not (sync_dir / ".sync.new").exists()
+    assert not (sync_dir.parent / ".sync.new").exists()
+    assert not (sync_dir.parent / ".sync.old").exists()
+
+    # hourly promotes the intact previous .sync
+    manager.hourly_backup()
+    assert manager.failures == []
+    base = sync_dir.parent
+    assert (base / "hour-0" / "source" / "change.txt").read_text() == "v1"
+
+
+def test_sync_without_link_dest_swaps_atomically_and_keeps_inodes(tmp_path, real_rsync):
+    config_path, source = _project(tmp_path, "sync_first 1\nlink_dest 0\n")
+    config = Config.load(str(config_path))
+    manager = BackupManager(config)
+
+    manager.sync()
+    base = tmp_path / "snapshots"
+    sync_dir = base / ".sync"
+    keep_ino = (sync_dir / "source" / "keep.txt").stat().st_ino
+
+    (source / "change.txt").write_text("v2-longer-content")
+    (source / "new.txt").write_text("new")
+    manager.sync()
+
+    assert manager.failures == []
+    assert (sync_dir / "source" / "keep.txt").stat().st_ino == keep_ino
+    assert (sync_dir / "source" / "change.txt").read_text() == "v2-longer-content"
+    assert (sync_dir / "source" / "new.txt").read_text() == "new"
+    assert not (base / ".sync.new").exists()
+    assert not (base / ".sync.old").exists()
+
+
+def test_sync_swaps_data_even_if_postexec_fails(tmp_path, real_rsync):
+    failing = _script(tmp_path / "post.sh", "exit 4\n")
+    config_path, source = _project(
+        tmp_path,
+        "sync_first 1\n"
+        f"cmd_postexec {failing}\n"
+        "stop_on_postexec_error 1\n",
+    )
+    config = Config.load(str(config_path))
+    manager = BackupManager(config)
+
+    manager.sync()
+
+    assert manager.failures  # postexec failure recorded
+    # but the successfully synced data was still promoted into .sync
+    assert (tmp_path / "snapshots" / ".sync" / "source" / "keep.txt").read_text() == "keep"
+    assert not (tmp_path / "snapshots" / ".sync.new").exists()
+
+
+def test_sync_seed_failure_keeps_previous_staging(tmp_path, real_rsync, monkeypatch):
+    config_path, source = _project(tmp_path, "sync_first 1\nlink_dest 0\n")
+    config = Config.load(str(config_path))
+    manager = BackupManager(config)
+    manager.sync()
+    sync_dir = tmp_path / "snapshots" / ".sync"
+
+    (source / "change.txt").write_text("v2-longer-content")
+
+    def boom(src, dst):
+        raise OSError("hard links not supported")
+
+    monkeypatch.setattr(manager.snapshot_manager, "create_hard_link_copy", boom)
+    manager.sync()
+
+    assert manager.failures
+    assert "preparing sync staging" in manager.failures[0]
+    assert (sync_dir / "source" / "change.txt").read_text() == "v1"
+    assert not (sync_dir.parent / ".sync.new").exists()
