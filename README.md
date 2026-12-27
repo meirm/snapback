@@ -499,6 +499,10 @@ retain month 13
 # Custom levels are allowed and get their own command:
 #retain alpha 6
 #retain beta 7
+# A later retain for the same name overrides the earlier count, so a base
+# config can be included and overridden per instance:
+#include_conf /etc/snapback.d
+#retain day 30
 
 # Backup points with explicit destinations avoid basename collisions and
 # allow per-source filters. Destinations are relative to the snapshot dir.
@@ -662,7 +666,7 @@ snapback --config /etc/rsnapshot.conf hourly
 | `sync_first` / `link_dest` / `one_fs` | native (note: snapback defaults `link_dest` to `1`) |
 | `cmd_preexec` / `cmd_postexec` / `stop_on_postexec_error` | native |
 | `verbose` / `loglevel` / `logfile` | parsed (`logfile` is used; levels documented below) |
-| `include_conf` | native (paths relative to the including file) |
+| `include_conf` | native (file or directory of `*.conf` drop-ins, dotfiles skipped, sorted order; later `retain` overrides earlier ones) |
 | `config_version` | accepted and reported by `configtest` |
 | `cmd_rm` / `cmd_logger` / `cmd_du` / `cmd_rsnapshot_diff` | accepted, ignored (snapback has its own `du`/`diff`) |
 | `no_create_root` | accepted; snapback always creates `TARGETBASE` (noted by `configtest`) |
@@ -740,6 +744,12 @@ Behaviour:
   refuses to rotate until a sync succeeds.
 - `.sync` is an internal directory: it is ignored by `list`, `du`, `snapls` and
   `recover`/`undel` reject it as a snapshot name.
+
+`include_conf <path>` includes another configuration file at that point, or
+every non-hidden file in a directory in sorted order (subdirectories and
+dot-files are skipped). Later directives win: a `retain` for an interval that
+was already defined overrides its count while keeping its position, and
+`configtest` reports the override as a note.
 
 After changing `retain` counts or interval names, run `snapback init` again to
 create the new snapshot slots (existing slots are left untouched).

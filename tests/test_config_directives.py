@@ -152,11 +152,13 @@ def test_invalid_retain_errors(tmp_path):
         _load(tmp_path, f"TARGETBASE='{tmp_path / 'snaps'}'\nDIRS='{one}'\nretain hour 0\n")
     with pytest.raises(ValueError, match="integer"):
         _load(tmp_path, f"TARGETBASE='{tmp_path / 'snaps'}'\nDIRS='{one}'\nretain hour many\n")
-    with pytest.raises(ValueError, match="Duplicate interval"):
-        _load(
-            tmp_path,
-            f"TARGETBASE='{tmp_path / 'snaps'}'\nDIRS='{one}'\nretain hour 2\nretain hour 3\n",
-        )
+    # duplicate retain in the same file: last wins (rsnapshot #330 semantics)
+    config = _load(
+        tmp_path,
+        f"TARGETBASE='{tmp_path / 'snaps'}'\nDIRS='{one}'\nretain hour 2\nretain hour 3\n",
+    )
+    assert config.intervals == [("hour", 3)]
+    assert any("overrides earlier value" in note for note in config.compat_notes)
 
 
 def test_unknown_directive_is_rejected(tmp_path):

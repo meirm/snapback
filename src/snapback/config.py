@@ -1000,6 +1000,28 @@ class Config:
         except (TypeError, ValueError):
             raise ConfigError(f"{name} must be an integer, got: {value!r}")
 
+    @staticmethod
+    def _merge_interval(parsed: dict, name: str, count: int) -> None:
+        """Add or override a retention interval, keeping the original position.
+
+        Later ``retain`` directives (including from ``include_conf`` files parsed
+        after the current one) override earlier counts for the same interval
+        (rsnapshot issue #330); the override is noted for ``configtest``.
+        """
+        for index, (existing_name, existing_count) in enumerate(parsed["intervals"]):
+            if existing_name == name:
+                if existing_count != count:
+                    parsed["notes"].append(
+                        f"retain {name}: {count} overrides earlier value {existing_count}"
+                    )
+                else:
+                    parsed["notes"].append(
+                        f"duplicate retain {name} {count} ignored"
+                    )
+                parsed["intervals"][index] = (name, count)
+                return
+        parsed["intervals"].append((name, count))
+
     @classmethod
     def _parse_config_file(cls, config_path: str, _depth: int = 0) -> dict:
         """Parse a snapback configuration file.
@@ -1117,7 +1139,7 @@ class Config:
                     err(f"retain count must be an integer, got '{count}'")
                 if count_int < 1:
                     err(f"retain count must be at least 1, got '{count}'")
-                parsed["intervals"].append((name, count_int))
+                cls._merge_interval(parsed, name, count_int)
 
             elif directive == "backup":
                 raw_tokens = _split_quoted_tokens(line)
@@ -1308,18 +1330,34 @@ class Config:
                 if not include_path.is_absolute():
                     include_path = (base_dir / include_path).resolve()
                 if not include_path.exists():
-                    err(f"included configuration not found: {include_path}")
-                sub = cls._parse_config_file(str(include_path), _depth + 1)
-                parsed["values"].update(sub["values"])
-                parsed["intervals"].extend(sub["intervals"])
-                parsed["backup_points"].extend(sub["backup_points"])
-                parsed["points"].extend(sub["points"])
-                parsed["excludes"].extend(sub["excludes"])
-                parsed["includes"].extend(sub["includes"])
-                parsed["exclude_files"].extend(sub["exclude_files"])
-                parsed["include_files"].extend(sub["include_files"])
-                parsed["settings"].update(sub["settings"])
-                parsed["notes"].extend(sub["notes"])
+                    err(f"included configuration path does not exist: {include_path}")
+
+                if include_path.is_dir():
+                    include_files = sorted(
+                        path
+                        for path in include_path.iterdir()
+                        if path.is_file() and not path.name.startswith(".")
+                    )
+                    if not include_files:
+                        parsed["notes"].append(
+                            f"include_conf directory {include_path} contained no files"
+                        )
+                else:
+                    include_files = [include_path]
+
+                for included_file in include_files:
+                    sub = cls._parse_config_file(str(included_file), _depth + 1)
+                    parsed["values"].update(sub["values"])
+                    for name, count in sub["intervals"]:
+                        cls._merge_interval(parsed, name, count)
+                    parsed["backup_points"].extend(sub["backup_points"])
+                    parsed["points"].extend(sub["points"])
+                    parsed["excludes"].extend(sub["excludes"])
+                    parsed["includes"].extend(sub["includes"])
+                    parsed["exclude_files"].extend(sub["exclude_files"])
+                    parsed["include_files"].extend(sub["include_files"])
+                    parsed["settings"].update(sub["settings"])
+                    parsed["notes"].extend(sub["notes"])
             else:
                 suggestions = difflib.get_close_matches(
                     directive, KNOWN_DIRECTIVES, n=1, cutoff=0.6

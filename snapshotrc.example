@@ -89,6 +89,8 @@ RSYNC_PARAMS=''
 # directives — snapshot_root, retain, backup, backup_script, backup_exec,
 # exclude/include, cmd_ssh, ssh_args, rsync_short_args, rsync_long_args,
 # link_dest, one_fs, verbose, loglevel, config_version, include_conf.
+# include_conf accepts a file or a directory (files sorted, dotfiles skipped);
+# a later 'retain <name> <count>' overrides an earlier one for that interval.
 # cmd_rm/cmd_logger/cmd_du are accepted and ignored; linux_lvm_* is rejected.
 # Validate this file any time with: snapback configtest
 
