@@ -3,14 +3,14 @@
 This module handles file recovery, snapshot tagging, and deletion operations.
 """
 
-import shutil
 import subprocess
 from pathlib import Path
 from typing import Optional
 
 from .config import Config
+from .log import log
 from .snapshot import SnapshotManager
-from .utils import safe_rmtree, validate_workspace_path
+from .utils import run_command, safe_rmtree, validate_workspace_path
 
 
 class RecoveryManager:
@@ -72,19 +72,21 @@ class RecoveryManager:
             validate_workspace_path(snapshot_path, self.workspace_root, "recover")
 
         if dry_run:
-            print(f"DRY RUN: Would recover from {snapshot_path}")
+            log.info(f"DRY RUN: Would recover from {snapshot_path}")
 
         # Recover each backed-up directory
-        for source_dir in self.config.dirs:
-            source_path = Path(source_dir).expanduser()
-            snapshot_subdir = snapshot_path / source_path.name
+        for point in self.config.iter_sources():
+            source_path = Path(point.source).expanduser()
+            snapshot_subdir = (
+                snapshot_path / point.dest if point.dest else snapshot_path
+            )
 
             if not snapshot_subdir.exists():
-                print(f"Warning: Snapshot subdirectory not found: {snapshot_subdir}")
+                log.warning(f"Warning: Snapshot subdirectory not found: {snapshot_subdir}")
                 continue
 
             if dry_run:
-                print(f"DRY RUN: Would rsync {snapshot_subdir} to {source_path}")
+                log.info(f"DRY RUN: Would rsync {snapshot_subdir} to {source_path}")
                 continue
 
             # Ensure target directory exists
@@ -94,19 +96,24 @@ class RecoveryManager:
             # never in a snapshot (.git, gitignored content, the snapshot base
             # directory, the local config) from being deleted by --delete.
             try:
-                cmd = ["rsync", "-a", "-v"]
+                cmd = [self.config.cmd_rsync, "-a", "-v"]
                 cmd.extend(self.config.recovery_protection(snapshot_path))
                 if keep_existing:
                     cmd.append("--ignore-existing")
                 else:
                     cmd.append("--delete")  # Delete files not in snapshot
                 cmd.extend([f"{snapshot_subdir}/", str(source_path)])
-                print(f"Running: {' '.join(cmd)}")
-                subprocess.run(cmd, check=True)
-                print(f"Recovered {source_path} from {snapshot_name}")
+                log.info(f"Running: {' '.join(cmd)}")
+                run_command(
+                    cmd,
+                    retries=self.config.retries,
+                    retry_wait=self.config.retry_wait,
+                    capture_output=False,
+                )
+                log.info(f"Recovered {source_path} from {snapshot_name}")
             except subprocess.CalledProcessError as e:
                 raise RuntimeError(
-                    f"Recovery failed for {source_dir} (rsync exit {e.returncode}). "
+                    f"Recovery failed for {point.source} (rsync exit {e.returncode}). "
                     f"The project may be partially restored; protected paths "
                     f"(.git, ignored files, the snapshot directory, the config) were left intact."
                 ) from e
@@ -135,19 +142,21 @@ class RecoveryManager:
             validate_workspace_path(snapshot_path, self.workspace_root, "undel")
 
         if dry_run:
-            print(f"DRY RUN: Would undelete from {snapshot_path}")
+            log.info(f"DRY RUN: Would undelete from {snapshot_path}")
 
         # Recover each backed-up directory
-        for source_dir in self.config.dirs:
-            source_path = Path(source_dir).expanduser()
-            snapshot_subdir = snapshot_path / source_path.name
+        for point in self.config.iter_sources():
+            source_path = Path(point.source).expanduser()
+            snapshot_subdir = (
+                snapshot_path / point.dest if point.dest else snapshot_path
+            )
 
             if not snapshot_subdir.exists():
-                print(f"Warning: Snapshot subdirectory not found: {snapshot_subdir}")
+                log.warning(f"Warning: Snapshot subdirectory not found: {snapshot_subdir}")
                 continue
 
             if dry_run:
-                print(
+                log.info(
                     f"DRY RUN: Would rsync (ignore-existing) {snapshot_subdir} to {source_path}"
                 )
                 continue
@@ -157,15 +166,20 @@ class RecoveryManager:
 
             # Run rsync with --ignore-existing to only restore deleted files
             try:
-                cmd = ["rsync", "-a", "-v"]
+                cmd = [self.config.cmd_rsync, "-a", "-v"]
                 cmd.extend(self.config.recovery_protection(snapshot_path))
                 cmd.append("--ignore-existing")  # Skip files that already exist
                 cmd.extend([f"{snapshot_subdir}/", str(source_path)])
-                print(f"Running: {' '.join(cmd)}")
-                subprocess.run(cmd, check=True)
-                print(f"Undeleted files to {source_path} from {snapshot_name}")
+                log.info(f"Running: {' '.join(cmd)}")
+                run_command(
+                    cmd,
+                    retries=self.config.retries,
+                    retry_wait=self.config.retry_wait,
+                    capture_output=False,
+                )
+                log.info(f"Undeleted files to {source_path} from {snapshot_name}")
             except subprocess.CalledProcessError as e:
-                print(f"Error undeleting {source_dir}: {e}")
+                log.error(f"Error undeleting {point.source}: {e}")
 
     def tag(self, snapshot_name: str, tag_name: str, dry_run: bool = False) -> None:
         """Create a named tag for a snapshot.
@@ -191,12 +205,12 @@ class RecoveryManager:
             raise FileExistsError(f"Tag already exists: {tag_name}")
 
         if dry_run:
-            print(f"DRY RUN: Would create tag {tag_name} from {snapshot_name}")
+            log.info(f"DRY RUN: Would create tag {tag_name} from {snapshot_name}")
             return
 
         # Create hard-link copy with the tag name
         self.snapshot_manager.create_hard_link_copy(snapshot_path, tag_path)
-        print(f"Created tag '{tag_name}' from {snapshot_name}")
+        log.info(f"Created tag '{tag_name}' from {snapshot_name}")
 
     def delete_path(self, path: str, dry_run: bool = False) -> None:
         """Delete a specific path from the hour-0 snapshot.
@@ -219,10 +233,10 @@ class RecoveryManager:
         target_path = Path(path).expanduser()
 
         # Find the corresponding path in hour-0
-        # The path in hour-0 is: hour-0/<source_dir_name>/<relative_path>
+        # The path in hour-0 is: hour-0/<dest>/<relative_path>
         deleted = False
-        for source_dir in self.config.dirs:
-            source_path = Path(source_dir).expanduser()
+        for point in self.config.iter_sources():
+            source_path = Path(point.source).expanduser()
 
             # Check if the target path is under this source directory
             try:
@@ -232,14 +246,15 @@ class RecoveryManager:
                 continue
 
             # Find the file in hour-0
-            hour_0_path = hour_0 / source_path.name / rel_path
+            base = hour_0 / point.dest if point.dest else hour_0
+            hour_0_path = base / rel_path
 
             if not hour_0_path.exists():
-                print(f"Warning: Path not found in hour-0: {hour_0_path}")
+                log.warning(f"Warning: Path not found in hour-0: {hour_0_path}")
                 continue
 
             if dry_run:
-                print(f"DRY RUN: Would delete {hour_0_path}")
+                log.info(f"DRY RUN: Would delete {hour_0_path}")
                 continue
 
             # Validate path is within workspace in local mode
@@ -253,30 +268,27 @@ class RecoveryManager:
             else:
                 hour_0_path.unlink()
 
-            print(f"Deleted from hour-0: {hour_0_path}")
+            log.info(f"Deleted from hour-0: {hour_0_path}")
             deleted = True
             break
 
         if not deleted and not dry_run:
-            print(f"Warning: Could not find {path} in any backed-up directory")
+            log.warning(f"Warning: Could not find {path} in any backed-up directory")
 
     def list_tagged_snapshots(self) -> list[str]:
         """List all tagged snapshots.
 
         Returns:
-            List of tag names (snapshot names that don't match the standard patterns)
+            List of tag names (snapshot names that are not rotation snapshots)
         """
         if not self.base_dir.exists():
             return []
 
         tags = []
         for item in self.base_dir.iterdir():
-            if item.is_dir() and not (
-                item.name.startswith("hour-")
-                or item.name.startswith("day-")
-                or item.name.startswith("week-")
-                or item.name.startswith("month-")
-            ):
+            if not item.is_dir() or item.name.startswith("_delete."):
+                continue
+            if not self.config.is_interval_snapshot(item.name):
                 tags.append(item.name)
 
         return sorted(tags)
@@ -297,18 +309,13 @@ class RecoveryManager:
             raise FileNotFoundError(f"Tag does not exist: {tag_name}")
 
         # Don't allow deleting standard snapshots
-        if (
-            tag_name.startswith("hour-")
-            or tag_name.startswith("day-")
-            or tag_name.startswith("week-")
-            or tag_name.startswith("month-")
-        ):
+        if self.config.is_interval_snapshot(tag_name):
             raise ValueError(
                 f"Cannot delete standard snapshot: {tag_name}. Use rotation commands instead."
             )
 
         if dry_run:
-            print(f"DRY RUN: Would delete tag {tag_name}")
+            log.info(f"DRY RUN: Would delete tag {tag_name}")
             return
 
         # Validate tag path is within workspace in local mode
@@ -317,4 +324,4 @@ class RecoveryManager:
             validate_workspace_path(tag_path, self.workspace_root, "delete tag")
 
         safe_rmtree(tag_path, self.workspace_root)
-        print(f"Deleted tag: {tag_name}")
+        log.info(f"Deleted tag: {tag_name}")

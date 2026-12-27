@@ -42,7 +42,7 @@ monthly → week-4 becomes month-0
 
 ### Python Modules
 
-The Python implementation consists of seven core modules in `src/snapback/`:
+The Python implementation consists of nine core modules in `src/snapback/`:
 
 - **cli.py** (625 lines) - Command-line interface
   - Argparse-based CLI with subcommands (init, hourly, recover, etc.)
@@ -59,9 +59,10 @@ The Python implementation consists of seven core modules in `src/snapback/`:
   - Hard link management via `cp -al`
   - Dry-run mode support
 
-- **snapshot.py** (282 lines) - Snapshot management
-  - Directory initialization and rotation logic
-  - Four-tier retention policy implementation
+- **snapshot.py** - Snapshot management
+  - Generic interval rotation driven by `Config.intervals` (`retain <name> <count>`)
+  - Hard-link copies (`cp -al` with symlink-preserving Python fallback)
+  - Optional lazy deletion of the oldest slot
   - Snapshot listing and validation
 
 - **recovery.py** (276 lines) - Recovery and tagging
@@ -76,8 +77,12 @@ The Python implementation consists of seven core modules in `src/snapback/`:
 
 - **utils.py** - Utility functions
   - Path handling and validation
-  - Error handling and logging
+  - Error handling, logging and subprocess retries
   - Common helper functions
+
+- **log.py** - Logger with optional `logfile` mirroring
+
+- **lock.py** - PID lockfile with stale-lock detection (`lockfile`, `stop_on_stale_lockfile`)
 
 ### Configuration System
 

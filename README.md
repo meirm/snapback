@@ -456,6 +456,65 @@ RSYNC_PARAMS="--max-size=1.5m --exclude=node_modules --exclude=.git"
 - **TARGETBASE**: Where snapshots are stored. Default: `~/.Snapshots`. Ensure this location has sufficient disk space.
 - **RSYNC_PARAMS**: Optional rsync flags for filtering/customization.
 
+### Retention and Backup Directives
+
+In addition to the bash-style variables, snapback understands rsnapshot-style
+directives in the same file:
+
+```bash
+# Retention: interval name and number of slots (ordered most -> least frequent).
+# The first interval is the one rsync writes into. Defaults: hour=24 day=8 week=5 month=13.
+retain hour 24
+retain day 8
+retain week 5
+retain month 13
+# Custom levels are allowed and get their own command:
+#retain alpha 6
+#retain beta 7
+
+# Backup points with explicit destinations avoid basename collisions and
+# allow per-source filters. Destinations are relative to the snapshot dir.
+#backup /srv/data/data srv-data/ exclude=*.tmp,*.log rsync_args=--bwlimit=16
+#backup /etc etc/ 
+
+# Global rsync filters
+#exclude *.pyc
+#include *.pdf
+#exclude_file /etc/backup.exclude
+
+# Locking (on by default at <TARGETBASE>/.snapback.lock; use `lockfile none` to disable)
+#lockfile /var/run/snapback.pid
+#stop_on_stale_lockfile 0
+
+# Move the oldest snapshot aside during rotation and delete it only after a
+# successful backup (protects the oldest copy if rsync fails)
+#use_lazy_deletes 1
+
+# rsync retry behaviour
+#retries 3
+#retry_wait 5
+
+# Durable log file (messages are always also printed to stdout/stderr)
+#logfile /var/log/snapback.log
+
+# Path to cp for hard-link copies (default: auto-detect; `cmd_cp none` forces the
+# built-in Python implementation)
+#cmd_cp /bin/cp
+#cmd_rsync /usr/bin/rsync
+```
+
+Validate a configuration without running a backup:
+
+```bash
+snapback --config /path/to/config configtest
+```
+
+Run any configured interval (including custom `retain` levels):
+
+```bash
+snapback run alpha
+```
+
 ### Example Configuration
 
 ```bash
@@ -492,7 +551,7 @@ snapback hourly
 snapback init
 ```
 
-Creates the directory structure for all 46 snapshots (hour-0 through month-12). Run this once before your first backup.
+Creates the directory structure for all configured snapshot slots (hour-0 through month-12 with the defaults, 50 directories). Run this once before your first backup.
 
 #### Generate Sample Configuration
 

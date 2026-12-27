@@ -56,7 +56,8 @@ class DiffManager:
             current_file.name,
             periods_ago,
             self.base_dir,
-            self.config.dirs,
+            self.config.iter_sources(),
+            intervals=self.config.intervals,
         )
 
         if not snapshot_file:
@@ -118,7 +119,8 @@ class DiffManager:
             current_file.name,
             periods_ago,
             self.base_dir,
-            self.config.dirs,
+            self.config.iter_sources(),
+            intervals=self.config.intervals,
         )
 
         if not snapshot_file:
@@ -175,7 +177,8 @@ class DiffManager:
         results = find_file_in_snapshots(
             filename,
             self.base_dir,
-            self.config.dirs,
+            self.config.iter_sources(),
+            intervals=self.config.intervals,
         )
 
         if not results:

@@ -4,15 +4,18 @@ This module provides the main CLI entry points for snapback operations.
 """
 
 import argparse
+import shutil
 import sys
 from pathlib import Path
 
 from snapback import __version__
 
 from .backup import BackupManager
-from .config import Config
+from .config import Config, ConfigError
 from .diff import DiffManager
 from .gitignore import ensure_gitignore_entries
+from .lock import LockError, LockFile
+from .log import configure_logging, log
 from .recovery import RecoveryManager
 from .snapshot import SnapshotManager
 from .utils import (
@@ -114,6 +117,22 @@ def create_parser() -> argparse.ArgumentParser:
     subparsers.add_parser(
         "monthly",
         help="Rotate to monthly snapshot",
+    )
+
+    # generic interval command
+    parser_run = subparsers.add_parser(
+        "run",
+        help="Run the backup/rotation for a configured interval (e.g. hour, day, alpha)",
+    )
+    parser_run.add_argument(
+        "interval",
+        help="Interval name as configured with 'retain <name> <count>'",
+    )
+
+    # configtest command
+    subparsers.add_parser(
+        "configtest",
+        help="Validate the configuration and exit",
     )
 
     # recover command
@@ -239,7 +258,7 @@ def load_config(config_path: str = None) -> Config:
         SystemExit: If configuration cannot be loaded
     """
     try:
-        return Config.load(config_path)
+        config = Config.load(config_path)
     except FileNotFoundError as e:
         print(f"Error: {e}", file=sys.stderr)
         print("\nRun 'snapback sampleconfig' to create a sample configuration file")
@@ -247,6 +266,18 @@ def load_config(config_path: str = None) -> Config:
     except ValueError as e:
         print(f"Error in configuration: {e}", file=sys.stderr)
         sys.exit(1)
+    except ConfigError as e:
+        print(f"Error in configuration: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    configure_logging(config.logfile)
+    return config
+
+
+def lock_for(config: Config) -> LockFile:
+    """Build a LockFile for a configuration (a no-op if locking is disabled)."""
+    path = Path(config.lockfile) if config.lockfile else None
+    return LockFile(path, stop_on_stale_lockfile=config.stop_on_stale_lockfile)
 
 
 def is_git_repository() -> bool:
@@ -407,11 +438,22 @@ def cmd_hourly(args: argparse.Namespace) -> int:
     backup_manager = BackupManager(config)
 
     try:
-        backup_manager.hourly_backup(dry_run=args.dry_run)
-        return 0
+        with lock_for(config):
+            backup_manager.hourly_backup(dry_run=args.dry_run)
+    except LockError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     except Exception as e:
         print(f"Error during hourly backup: {e}", file=sys.stderr)
         return 1
+
+    if backup_manager.failures:
+        print(
+            f"Error: hourly backup completed with {len(backup_manager.failures)} failure(s)",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
 
 
 def cmd_daily(args: argparse.Namespace) -> int:
@@ -427,8 +469,12 @@ def cmd_daily(args: argparse.Namespace) -> int:
     backup_manager = BackupManager(config)
 
     try:
-        backup_manager.daily_backup(dry_run=args.dry_run)
+        with lock_for(config):
+            backup_manager.daily_backup(dry_run=args.dry_run)
         return 0
+    except LockError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     except Exception as e:
         print(f"Error during daily rotation: {e}", file=sys.stderr)
         return 1
@@ -447,8 +493,12 @@ def cmd_weekly(args: argparse.Namespace) -> int:
     backup_manager = BackupManager(config)
 
     try:
-        backup_manager.weekly_backup(dry_run=args.dry_run)
+        with lock_for(config):
+            backup_manager.weekly_backup(dry_run=args.dry_run)
         return 0
+    except LockError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     except Exception as e:
         print(f"Error during weekly rotation: {e}", file=sys.stderr)
         return 1
@@ -467,11 +517,95 @@ def cmd_monthly(args: argparse.Namespace) -> int:
     backup_manager = BackupManager(config)
 
     try:
-        backup_manager.monthly_backup(dry_run=args.dry_run)
+        with lock_for(config):
+            backup_manager.monthly_backup(dry_run=args.dry_run)
         return 0
+    except LockError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     except Exception as e:
         print(f"Error during monthly rotation: {e}", file=sys.stderr)
         return 1
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    """Run the backup/rotation for an arbitrary configured interval.
+
+    Args:
+        args: Parsed command-line arguments (with ``interval``)
+
+    Returns:
+        Exit code (0 for success)
+    """
+    config = load_config(args.config)
+    backup_manager = BackupManager(config)
+    dry_run = getattr(args, "dry_run", False)
+
+    try:
+        with lock_for(config):
+            backup_manager.run_interval(args.interval, dry_run=dry_run)
+    except LockError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f"Error during {args.interval} run: {e}", file=sys.stderr)
+        return 1
+
+    if backup_manager.failures:
+        print(
+            f"Error: {args.interval} run completed with "
+            f"{len(backup_manager.failures)} failure(s)",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def cmd_configtest(args: argparse.Namespace) -> int:
+    """Validate the configuration file and report problems.
+
+    Args:
+        args: Parsed command-line arguments
+
+    Returns:
+        Exit code (0 if the configuration is valid)
+    """
+    config_path = getattr(args, "config", None)
+    try:
+        config = Config.load(config_path)
+    except (FileNotFoundError, ValueError, ConfigError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+    intervals = ", ".join(f"{name}={count}" for name, count in config.intervals)
+    print(f"Configuration OK: {config.config_path}")
+    print(f"  target base: {config.target_base}")
+    print(f"  intervals:   {intervals}")
+    print(f"  sources:     {len(config.iter_sources())}")
+    for point in config.iter_sources():
+        dest = point.dest or "<snapshot root>"
+        print(f"    {point.source} -> {dest}")
+    print(f"  lockfile:    {config.lockfile or 'disabled'}")
+    print(f"  lazy delete: {'on' if config.use_lazy_deletes else 'off'}")
+
+    if not shutil.which(config.cmd_rsync):
+        print(f"Error: rsync binary not found: {config.cmd_rsync}", file=sys.stderr)
+        return 1
+
+    if config.cmd_cp and str(config.cmd_cp).lower() not in ("none", "no", "off", "false"):
+        if not shutil.which(config.cmd_cp):
+            print(f"Error: cp binary not found: {config.cmd_cp}", file=sys.stderr)
+            return 1
+
+    for point in config.iter_sources():
+        source = Path(point.source).expanduser()
+        if not source.exists():
+            print(f"Warning: source directory does not exist yet: {point.source}")
+
+    return 0
 
 
 def cmd_recover(args: argparse.Namespace) -> int:
@@ -487,12 +621,16 @@ def cmd_recover(args: argparse.Namespace) -> int:
     recovery_manager = RecoveryManager(config)
 
     try:
-        recovery_manager.recover(
-            args.snapshot,
-            dry_run=args.dry_run,
-            keep_existing=getattr(args, "keep_existing", False),
-        )
+        with lock_for(config):
+            recovery_manager.recover(
+                args.snapshot,
+                dry_run=args.dry_run,
+                keep_existing=getattr(args, "keep_existing", False),
+            )
         return 0
+    except LockError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     except (FileNotFoundError, ValueError, RuntimeError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
@@ -511,8 +649,12 @@ def cmd_undel(args: argparse.Namespace) -> int:
     recovery_manager = RecoveryManager(config)
 
     try:
-        recovery_manager.undel(args.snapshot, dry_run=args.dry_run)
+        with lock_for(config):
+            recovery_manager.undel(args.snapshot, dry_run=args.dry_run)
         return 0
+    except LockError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     except (FileNotFoundError, ValueError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
@@ -531,8 +673,12 @@ def cmd_tag(args: argparse.Namespace) -> int:
     recovery_manager = RecoveryManager(config)
 
     try:
-        recovery_manager.tag(args.snapshot, args.tagname, dry_run=args.dry_run)
+        with lock_for(config):
+            recovery_manager.tag(args.snapshot, args.tagname, dry_run=args.dry_run)
         return 0
+    except LockError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     except (FileNotFoundError, FileExistsError, ValueError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
@@ -551,8 +697,12 @@ def cmd_delete(args: argparse.Namespace) -> int:
     recovery_manager = RecoveryManager(config)
 
     try:
-        recovery_manager.delete_path(args.path, dry_run=args.dry_run)
+        with lock_for(config):
+            recovery_manager.delete_path(args.path, dry_run=args.dry_run)
         return 0
+    except LockError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     except (FileNotFoundError, ValueError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
@@ -586,7 +736,8 @@ def cmd_list(args: argparse.Namespace) -> int:
         results = find_file_in_snapshots(
             args.filename,
             Path(config.target_base),
-            config.dirs,
+            config.iter_sources(),
+            intervals=config.intervals,
         )
 
         if not results:
@@ -613,7 +764,7 @@ def cmd_list(args: argparse.Namespace) -> int:
         return 0
 
     # Sort by age
-    snapshots = sort_snapshots_by_age(snapshots)
+    snapshots = sort_snapshots_by_age(snapshots, config.intervals)
 
     print(f"Snapshots in {config.target_base}:")
     print()
@@ -688,6 +839,8 @@ def main() -> int:
         "daily": cmd_daily,
         "weekly": cmd_weekly,
         "monthly": cmd_monthly,
+        "run": cmd_run,
+        "configtest": cmd_configtest,
         "recover": cmd_recover,
         "undel": cmd_undel,
         "tag": cmd_tag,

@@ -7,9 +7,53 @@ and other helper operations.
 import os
 import re
 import shutil
+import subprocess
+import time
 from pathlib import Path
 from typing import Optional
 
+from .log import log
+
+
+def run_command(
+    cmd: list[str],
+    retries: int = 1,
+    retry_wait: float = 0,
+    **kwargs,
+) -> subprocess.CompletedProcess:
+    """Run a command with retries.
+
+    Args:
+        cmd: Command and arguments to execute.
+        retries: Number of attempts (1 = no retry).
+        retry_wait: Seconds to wait between attempts.
+        **kwargs: Passed to subprocess.run.
+
+    Returns:
+        CompletedProcess from the successful attempt.
+
+    Raises:
+        subprocess.CalledProcessError: If every attempt fails.
+    """
+    attempts = max(1, int(retries))
+    kwargs.setdefault("check", True)
+    last_error: Optional[subprocess.CalledProcessError] = None
+
+    for attempt in range(1, attempts + 1):
+        try:
+            return subprocess.run(cmd, **kwargs)
+        except subprocess.CalledProcessError as exc:
+            last_error = exc
+            if attempt < attempts:
+                log.warning(
+                    f"Warning: command failed (attempt {attempt}/{attempts}), "
+                    f"retrying in {retry_wait}s: {' '.join(cmd)}"
+                )
+                if retry_wait:
+                    time.sleep(retry_wait)
+
+    assert last_error is not None
+    raise last_error
 
 def snapshot_to_hours(snapshot_name: str) -> int:
     """Convert a snapshot name to hours for sorting.
@@ -52,20 +96,50 @@ def snapshot_to_hours(snapshot_name: str) -> int:
     return 999999
 
 
-def sort_snapshots_by_age(snapshots: list[str]) -> list[str]:
+def sort_snapshots_by_age(
+    snapshots: list[str], intervals: Optional[list[tuple[str, int]]] = None
+) -> list[str]:
     """Sort snapshots by age (newest first).
 
     Args:
         snapshots: List of snapshot names
+        intervals: Optional ordered (name, retain) list for custom interval names
 
     Returns:
         Sorted list of snapshot names (newest to oldest)
     """
+    if intervals:
+        order = {name: index for index, (name, _) in enumerate(intervals)}
+
+        def key(name: str):
+            match = re.match(r"^(.+)-(\d+)$", name)
+            if match and match.group(1) in order:
+                return (order[match.group(1)], int(match.group(2)))
+            return (len(order), snapshot_to_hours(name))
+
+        return sorted(snapshots, key=key)
     return sorted(snapshots, key=snapshot_to_hours)
 
 
+def _source_entries(source_dirs) -> list[tuple[str, str]]:
+    """Normalize source specifications into (source, snapshot dest) pairs."""
+    entries: list[tuple[str, str]] = []
+    for entry in source_dirs:
+        if hasattr(entry, "source") and hasattr(entry, "dest"):
+            entries.append((entry.source, entry.dest))
+            continue
+        source = str(entry)
+        name = Path(source).name
+        dest = "" if name in ("", ".") else name
+        entries.append((source, dest))
+    return entries
+
+
 def find_file_in_snapshots(
-    filename: str, base_dir: Path, source_dirs: list[str]
+    filename: str,
+    base_dir: Path,
+    source_dirs: list,
+    intervals: Optional[list[tuple[str, int]]] = None,
 ) -> list[tuple[str, Path]]:
     """Find all occurrences of a file in snapshots.
 
@@ -84,15 +158,14 @@ def find_file_in_snapshots(
 
     results = []
 
-    # Get all snapshots (including tagged ones)
+    # Get all snapshots (including tagged ones), skipping deferred deletes
     for snapshot_dir in base_dir.iterdir():
-        if not snapshot_dir.is_dir():
+        if not snapshot_dir.is_dir() or snapshot_dir.name.startswith("_delete."):
             continue
 
-        # Search in each source directory within the snapshot
-        for source_dir in source_dirs:
-            source_path = Path(source_dir).expanduser()
-            snapshot_subdir = snapshot_dir / source_path.name
+        # Search in each backup point's destination within the snapshot
+        for _source, dest in _source_entries(source_dirs):
+            snapshot_subdir = snapshot_dir / dest if dest else snapshot_dir
 
             if not snapshot_subdir.exists():
                 continue
@@ -104,7 +177,12 @@ def find_file_in_snapshots(
                     results.append((snapshot_dir.name, file_path))
 
     # Sort by age (newest first)
-    results.sort(key=lambda x: snapshot_to_hours(x[0]))
+    if intervals:
+        ordered = sort_snapshots_by_age([name for name, _ in results], intervals)
+        rank = {name: index for index, name in enumerate(ordered)}
+        results.sort(key=lambda x: rank.get(x[0], 999999))
+    else:
+        results.sort(key=lambda x: snapshot_to_hours(x[0]))
 
     return results
 
@@ -147,7 +225,11 @@ def format_file_listing(
 
 
 def get_file_from_snapshot(
-    filename: str, periods_ago: int, base_dir: Path, source_dirs: list[str]
+    filename: str,
+    periods_ago: int,
+    base_dir: Path,
+    source_dirs: list,
+    intervals: Optional[list[tuple[str, int]]] = None,
 ) -> Optional[Path]:
     """Get a file from N periods ago.
 
@@ -163,7 +245,7 @@ def get_file_from_snapshot(
         Path to the file in the snapshot, or None if not found
     """
     # Find all occurrences of the file
-    results = find_file_in_snapshots(filename, base_dir, source_dirs)
+    results = find_file_in_snapshots(filename, base_dir, source_dirs, intervals=intervals)
 
     if not results:
         return None

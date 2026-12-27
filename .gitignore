@@ -53,3 +53,6 @@ Thumbs.db
 
 # snapback - local snapshot backups
 .snapshots/
+
+# snapback lockfile
+.snapback.lock

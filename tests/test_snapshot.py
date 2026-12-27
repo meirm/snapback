@@ -118,12 +118,12 @@ def test_rotate_weekly(initialized_snapshots, sample_snapshot):
 
     manager.rotate_weekly()
 
-    # day-7 should become week-0 (using hard links)
+    # day-7 is promoted (moved) into week-0; it must not be duplicated
     assert (base / "week-0" / "marker.txt").read_text() == "day-7"
     assert (base / "week-1" / "marker.txt").read_text() == "week-0"
 
-    # day-7 should still exist (hard-linked, not moved)
-    assert (base / "day-7" / "marker.txt").exists()
+    # the promotion is a move, matching rsnapshot: day-7 no longer exists
+    assert not (base / "day-7").exists()
 
 
 def test_rotate_monthly(initialized_snapshots, sample_snapshot):

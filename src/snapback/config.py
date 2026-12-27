@@ -3,10 +3,15 @@
 import os
 import re
 import shlex
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
 
-from .utils import is_dangerous_targetbase, is_safe_workspace_path, validate_workspace_path
+from .utils import is_dangerous_targetbase, is_safe_workspace_path
+
+DEFAULT_INTERVALS = [("hour", 24), ("day", 8), ("week", 5), ("month", 13)]
+LEGACY_INTERVAL_NAMES = ("hour", "day", "week", "month")
+INTERVAL_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 
 
 class ConfigError(Exception):
@@ -15,12 +20,82 @@ class ConfigError(Exception):
     pass
 
 
+@dataclass
+class BackupPoint:
+    """A source directory and where it is stored inside a snapshot.
+
+    Attributes:
+        source: Path to the directory that is backed up.
+        dest: Path relative to the snapshot directory where the source is
+            stored. An empty string stores the source contents directly in the
+            snapshot root (used by the project-local ``DIRS='.'`` mode).
+        excludes: Extra rsync exclude patterns for this backup point.
+        includes: Extra rsync include patterns for this backup point.
+        exclude_files: Files with exclude patterns for this backup point.
+        rsync_args: Extra rsync arguments for this backup point.
+    """
+
+    source: str
+    dest: str = ""
+    excludes: List[str] = field(default_factory=list)
+    includes: List[str] = field(default_factory=list)
+    exclude_files: List[str] = field(default_factory=list)
+    rsync_args: List[str] = field(default_factory=list)
+
+    def rsync_filter_args(self) -> List[str]:
+        """Build rsync arguments for this point's includes/excludes."""
+        args: List[str] = []
+        for pattern in self.includes:
+            args.append(f"--include={pattern}")
+        for pattern in self.excludes:
+            args.append(f"--exclude={pattern}")
+        for path in self.exclude_files:
+            args.append(f"--exclude-from={path}")
+        args.extend(self.rsync_args)
+        return args
+
+
+def _default_dest_for(source: str) -> str:
+    """Derive the snapshot destination path for a source directory.
+
+    ``.`` (the project-local root) is stored directly at the snapshot root.
+    """
+    name = Path(source).name
+    if name in ("", ".", os.sep):
+        return ""
+    return name
+
+
+def _normalize_dest(dest: str, source: str) -> str:
+    """Validate and normalize a snapshot destination path."""
+    cleaned = dest.replace("\\", "/").strip()
+    if cleaned.startswith("/"):
+        raise ConfigError(
+            f"Invalid backup destination '{dest}': path must stay inside the snapshot "
+            f"directory (no absolute paths or '..')"
+        )
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.strip("/")
+    if cleaned in ("", "."):
+        return _default_dest_for(source)
+    parts = cleaned.split("/")
+    for part in parts:
+        if part in ("", ".", ".."):
+            raise ConfigError(
+                f"Invalid backup destination '{dest}': path must stay inside the snapshot "
+                f"directory (no absolute paths or '..')"
+            )
+    return "/".join(parts)
+
+
 class Config:
     """
     Configuration for snapback backup system.
 
-    Loads configuration from bash-style config files (e.g., ~/.snapshotrc)
-    and provides validation and defaults.
+    Loads configuration from bash-style config files (e.g., ~/.snapshotrc) and
+    also understands rsnapshot-style directives (``retain``, ``backup``,
+    ``exclude``, ``lockfile``, ...).
     """
 
     def __init__(
@@ -34,6 +109,20 @@ class Config:
         msnaps: int = 12,
         config_path: Optional[str] = None,
         is_local: bool = False,
+        intervals: Optional[List[tuple]] = None,
+        sources: Optional[List[BackupPoint]] = None,
+        global_excludes: Optional[List[str]] = None,
+        global_includes: Optional[List[str]] = None,
+        exclude_files: Optional[List[str]] = None,
+        include_files: Optional[List[str]] = None,
+        use_lazy_deletes: bool = False,
+        lockfile: Optional[str] = "",
+        stop_on_stale_lockfile: bool = False,
+        retries: int = 1,
+        retry_wait: float = 0,
+        logfile: Optional[str] = None,
+        cmd_cp: Optional[str] = None,
+        cmd_rsync: str = "rsync",
     ):
         """
         Initialize configuration.
@@ -42,24 +131,86 @@ class Config:
             dirs: List of source directories to backup
             targetbase: Base directory for storing snapshots
             rsync_params: Additional rsync parameters
-            hsnaps: Number of hourly snapshots (default: 23)
-            dsnaps: Number of daily snapshots (default: 7)
-            wsnaps: Number of weekly snapshots (default: 4)
-            msnaps: Number of monthly snapshots (default: 12)
+            hsnaps: Number of hourly snapshots (legacy, default: 23)
+            dsnaps: Number of daily snapshots (legacy, default: 7)
+            wsnaps: Number of weekly snapshots (legacy, default: 4)
+            msnaps: Number of monthly snapshots (legacy, default: 12)
             config_path: Path to the config file that was loaded
-            is_local: True if using project-local mode (./. snapshotrc)
+            is_local: True if using project-local mode (./.snapshotrc)
+            intervals: Ordered list of (name, retain) tuples (most frequent first)
+            sources: Explicit backup points (source -> snapshot destination)
+            global_excludes: Global rsync exclude patterns
+            global_includes: Global rsync include patterns
+            exclude_files: Files containing exclude patterns
+            include_files: Files containing include patterns
+            use_lazy_deletes: Move oldest snapshots aside and delete after success
+            lockfile: Path to the lockfile; empty string means the default under
+                TARGETBASE, ``None`` disables locking
+            stop_on_stale_lockfile: Refuse to start when a stale lockfile exists
+            retries: Number of rsync attempts (1 = no retry)
+            retry_wait: Seconds to wait between rsync attempts
+            logfile: Optional log file path
+            cmd_cp: Path to cp for ``cp -al`` (None = auto-detect, ``"none"`` = disabled)
+            cmd_rsync: Path/name of the rsync binary
         """
-        self.dirs = [os.path.expanduser(d) for d in dirs]
         self.target_base = os.path.expanduser(targetbase)  # Use target_base for consistency
         self.rsync_params = rsync_params
-        self.hsnaps = hsnaps
-        self.dsnaps = dsnaps
-        self.wsnaps = wsnaps
-        self.msnaps = msnaps
         self.config_path = config_path
         self.is_local = is_local
 
+        # Sources: explicit backup points plus any plain dirs added later.
+        if sources:
+            self.sources = list(sources)
+            expanded_dirs = [os.path.expanduser(s.source) for s in self.sources]
+        else:
+            self.sources = []
+            expanded_dirs = [os.path.expanduser(d) for d in dirs]
+        self.dirs = expanded_dirs
+
+        # Intervals
+        if intervals:
+            self.intervals = [(str(name), int(count)) for name, count in intervals]
+        else:
+            self.intervals = [
+                ("hour", hsnaps + 1),
+                ("day", dsnaps + 1),
+                ("week", wsnaps + 1),
+                ("month", msnaps + 1),
+            ]
+        interval_map = dict(self.intervals)
+        self.hsnaps = interval_map.get("hour", hsnaps + 1) - 1
+        self.dsnaps = interval_map.get("day", dsnaps + 1) - 1
+        self.wsnaps = interval_map.get("week", wsnaps + 1) - 1
+        self.msnaps = interval_map.get("month", msnaps + 1) - 1
+
+        self.global_excludes = list(global_excludes or [])
+        self.global_includes = list(global_includes or [])
+        self.exclude_files = list(exclude_files or [])
+        self.include_files = list(include_files or [])
+        self.use_lazy_deletes = bool(use_lazy_deletes)
+        self.stop_on_stale_lockfile = bool(stop_on_stale_lockfile)
+        self.retries = max(1, int(retries))
+        self.retry_wait = max(0.0, float(retry_wait))
+        self.logfile = os.path.expanduser(logfile) if logfile else None
+        self.cmd_cp = cmd_cp
+        self.cmd_rsync = cmd_rsync or "rsync"
+
+        if lockfile == "":
+            # Not configured: default lock under the snapshot tree.
+            self.lockfile: Optional[str] = os.path.join(
+                self.target_base, ".snapback.lock"
+            )
+        elif lockfile is None:
+            self.lockfile = None
+        else:
+            value = os.path.expanduser(str(lockfile))
+            self.lockfile = None if value.strip().lower() == "none" else value
+
         self._validate()
+
+    # ------------------------------------------------------------------
+    # Validation
+    # ------------------------------------------------------------------
 
     def _validate(self):
         """Validate configuration values."""
@@ -67,6 +218,38 @@ class Config:
             raise ConfigError("DIRS is required and cannot be empty")
         if not self.target_base:
             raise ConfigError("TARGETBASE is required and cannot be empty")
+
+        # Intervals
+        if not self.intervals:
+            raise ConfigError("At least one retention interval is required")
+        seen_names = set()
+        for name, count in self.intervals:
+            if not INTERVAL_NAME_RE.match(name):
+                raise ConfigError(
+                    f"Invalid interval name '{name}': use letters, digits and underscores only"
+                )
+            if name in seen_names:
+                raise ConfigError(f"Duplicate interval name: '{name}'")
+            seen_names.add(name)
+            if count < 1:
+                raise ConfigError(f"Interval '{name}' must retain at least 1 snapshot")
+
+        # Backup points and destination collisions
+        points = self.iter_sources()
+        seen_dests = {}
+        for point in points:
+            if point.dest == "" and len(points) > 1:
+                raise ConfigError(
+                    "Only one backup point may target the snapshot root (empty destination); "
+                    f"check DIRS/backup definitions ({point.source})"
+                )
+            if point.dest in seen_dests:
+                raise ConfigError(
+                    f"Destination collision: '{point.dest}' is used by both "
+                    f"{seen_dests[point.dest]} and {point.source}. "
+                    f"Use a 'backup <source> <dest>' line to give each source a unique path."
+                )
+            seen_dests[point.dest] = point.source
 
         # Check for dangerous TARGETBASE in any mode (system directories)
         is_dangerous, reason = is_dangerous_targetbase(self.target_base, is_local=False)
@@ -90,7 +273,9 @@ class Config:
                 workspace_root = Path(self.config_path).parent.resolve()
 
                 # Check for dangerous paths in local mode
-                is_dangerous_local, reason_local = is_dangerous_targetbase(self.target_base, is_local=True)
+                is_dangerous_local, reason_local = is_dangerous_targetbase(
+                    self.target_base, is_local=True
+                )
                 if is_dangerous_local:
                     raise ConfigError(
                         f"Dangerous TARGETBASE in local mode: {reason_local}\n"
@@ -123,6 +308,19 @@ class Config:
                             f"Workspace root: {workspace_root}\n"
                             f"Use '.' to backup the entire project directory"
                         )
+
+                # Lockfile and logfile must stay inside the workspace too
+                for label, value in (("lockfile", self.lockfile), ("logfile", self.logfile)):
+                    if not value:
+                        continue
+                    path = Path(value)
+                    if not path.is_absolute():
+                        path = (workspace_root / path).resolve()
+                    if not is_safe_workspace_path(path, workspace_root):
+                        raise ConfigError(
+                            f"{label} must be within workspace in local mode: {value}\n"
+                            f"Workspace root: {workspace_root}"
+                        )
         else:
             # In non-local mode, require absolute paths
             for d in self.dirs:
@@ -130,7 +328,93 @@ class Config:
                     raise ConfigError(f"Directory must be absolute path in global mode: {d}")
 
             if not os.path.isabs(self.target_base):
-                raise ConfigError(f"TARGETBASE must be absolute path in global mode: {self.target_base}")
+                raise ConfigError(
+                    f"TARGETBASE must be absolute path in global mode: {self.target_base}"
+                )
+
+            if self.lockfile and not os.path.isabs(self.lockfile):
+                raise ConfigError(
+                    f"lockfile must be a full path in global mode: {self.lockfile}"
+                )
+            if self.logfile and not os.path.isabs(self.logfile):
+                raise ConfigError(
+                    f"logfile must be a full path in global mode: {self.logfile}"
+                )
+
+    # ------------------------------------------------------------------
+    # Backup point helpers
+    # ------------------------------------------------------------------
+
+    def iter_sources(self) -> List[BackupPoint]:
+        """Return all backup points, including dirs appended after loading.
+
+        The legacy ``DIRS`` entries and explicit ``backup`` directives are
+        merged; entries appended to ``config.dirs`` at runtime (e.g. by tests)
+        are picked up as simple backup points.
+        """
+        points = list(self.sources)
+        known = {point.source for point in points}
+        for source in self.dirs:
+            if source not in known:
+                points.append(BackupPoint(source=source, dest=_default_dest_for(source)))
+        return points
+
+    def dest_for(self, source: str) -> str:
+        """Return the snapshot destination path configured for a source."""
+        for point in self.iter_sources():
+            if point.source == source:
+                return point.dest
+        return _default_dest_for(source)
+
+    def snapshot_subdir(self, snapshot_path: Path, point: BackupPoint) -> Path:
+        """Return the directory inside a snapshot for a backup point."""
+        return snapshot_path / point.dest if point.dest else snapshot_path
+
+    # ------------------------------------------------------------------
+    # Interval helpers
+    # ------------------------------------------------------------------
+
+    @property
+    def interval_names(self) -> List[str]:
+        """Ordered interval names (most frequent first)."""
+        return [name for name, _ in self.intervals]
+
+    @property
+    def lowest_interval(self) -> str:
+        """Name of the most frequent interval (the one rsync writes into)."""
+        return self.intervals[0][0]
+
+    def retain_for(self, interval: str) -> int:
+        """Return the retention count for an interval name."""
+        for name, count in self.intervals:
+            if name == interval:
+                return count
+        raise KeyError(interval)
+
+    def parse_snapshot(self, snapshot_name: str) -> Optional[tuple]:
+        """Parse a snapshot directory name into (interval, index).
+
+        Returns None for tagged snapshots and lazy-delete directories.
+        """
+        if not snapshot_name or snapshot_name.startswith("_delete."):
+            return None
+        match = re.match(r"^(.+)-(\d+)$", snapshot_name)
+        if not match:
+            return None
+        interval, number = match.groups()
+        if interval in self.interval_names:
+            return interval, int(number)
+        if interval in LEGACY_INTERVAL_NAMES:
+            return interval, int(number)
+        return None
+
+    def is_interval_snapshot(self, snapshot_name: str) -> bool:
+        """Return True if the name is a rotation-managed snapshot."""
+        return self.parse_snapshot(snapshot_name) is not None
+
+    # ------------------------------------------------------------------
+    # rsync filter helpers
+    # ------------------------------------------------------------------
 
     def _snapshot_dir_patterns(self) -> list[str]:
         """Patterns that match the snapshot directory as rsync sees it.
@@ -177,6 +461,20 @@ class Config:
             args.append(f"--exclude={pattern}")
         return args
 
+    @property
+    def global_filter_args(self) -> list[str]:
+        """rsync arguments for global include/exclude directives."""
+        args: list[str] = []
+        for pattern in self.global_includes:
+            args.append(f"--include={pattern}")
+        for pattern in self.global_excludes:
+            args.append(f"--exclude={pattern}")
+        for path in self.include_files:
+            args.append(f"--include-from={path}")
+        for path in self.exclude_files:
+            args.append(f"--exclude-from={path}")
+        return args
+
     def recovery_protection(self, snapshot_root: Path) -> list[str]:
         """rsync arguments that stop a recovery from deleting non-snapshot content.
 
@@ -206,6 +504,10 @@ class Config:
         if gitignore.exists():
             args.append(f"--exclude-from={gitignore}")
         return args
+
+    # ------------------------------------------------------------------
+    # Loading
+    # ------------------------------------------------------------------
 
     @classmethod
     def load(cls, config_path: Optional[str] = None) -> "Config":
@@ -275,81 +577,316 @@ class Config:
                 f"Run 'snapback sampleconfig > {config_path}' to create one."
             )
 
-        config_data = cls._parse_bash_config(config_path)
+        parsed = cls._parse_config_file(config_path)
 
         # Extract required fields
-        dirs_str = config_data.get("DIRS", "")
-        if not dirs_str:
+        dirs_str = parsed["values"].get("DIRS", "")
+        backup_points = parsed["backup_points"]
+        if not dirs_str and not backup_points:
             raise ConfigError(f"DIRS not found in {config_path}")
 
         # Parse space-separated directories, respecting quotes
-        try:
-            dirs = shlex.split(dirs_str)
-        except ValueError as e:
-            raise ConfigError(f"Failed to parse DIRS: {e}")
+        dirs: list[str] = []
+        if dirs_str:
+            try:
+                dirs = shlex.split(dirs_str)
+            except ValueError as e:
+                raise ConfigError(f"Failed to parse DIRS: {e}")
 
-        targetbase = config_data.get("TARGETBASE", os.path.expanduser("~/.Snapshots"))
-        rsync_params = config_data.get("RSYNC_PARAMS", "")
+        targetbase = parsed["values"].get(
+            "TARGETBASE", os.path.expanduser("~/.Snapshots")
+        )
+        rsync_params = parsed["values"].get(
+            "RSYNC_PARAMS", parsed["values"].get("RSYNCPARAMS", "")
+        )
 
-        # Optional: snapshot counts (use defaults if not specified)
-        hsnaps = int(config_data.get("hsnaps", "23"))
-        dsnaps = int(config_data.get("dsnaps", "7"))
-        wsnaps = int(config_data.get("wsnaps", "4"))
-        msnaps = int(config_data.get("msnaps", "12"))
+        # Retention: rsnapshot-style `retain` directives win over legacy keys.
+        if parsed["intervals"]:
+            intervals = parsed["intervals"]
+            legacy = {}
+        else:
+            legacy = {}
+            for key in ("hsnaps", "dsnaps", "wsnaps", "msnaps"):
+                if key in parsed["values"]:
+                    legacy[key] = parsed["values"][key]
+            intervals = [
+                ("hour", cls._int_value("hsnaps", legacy.get("hsnaps", 23)) + 1),
+                ("day", cls._int_value("dsnaps", legacy.get("dsnaps", 7)) + 1),
+                ("week", cls._int_value("wsnaps", legacy.get("wsnaps", 4)) + 1),
+                ("month", cls._int_value("msnaps", legacy.get("msnaps", 12)) + 1),
+            ]
 
+        settings = parsed["settings"]
         return cls(
             dirs=dirs,
             targetbase=targetbase,
             rsync_params=rsync_params,
-            hsnaps=hsnaps,
-            dsnaps=dsnaps,
-            wsnaps=wsnaps,
-            msnaps=msnaps,
             config_path=config_path,
             is_local=is_local,
+            intervals=intervals,
+            sources=backup_points,
+            global_excludes=parsed["excludes"],
+            global_includes=parsed["includes"],
+            exclude_files=parsed["exclude_files"],
+            include_files=parsed["include_files"],
+            use_lazy_deletes=settings.get("use_lazy_deletes", False),
+            lockfile=settings.get("lockfile", ""),
+            stop_on_stale_lockfile=settings.get("stop_on_stale_lockfile", False),
+            retries=settings.get("retries", 1),
+            retry_wait=settings.get("retry_wait", 0),
+            logfile=settings.get("logfile"),
+            cmd_cp=settings.get("cmd_cp"),
+            cmd_rsync=settings.get("cmd_rsync", "rsync"),
         )
 
     @staticmethod
-    def _parse_bash_config(config_path: str) -> dict:
+    def _int_value(name: str, value) -> int:
+        try:
+            return int(str(value).strip())
+        except (TypeError, ValueError):
+            raise ConfigError(f"{name} must be an integer, got: {value!r}")
+
+    @classmethod
+    def _parse_config_file(cls, config_path: str, _depth: int = 0) -> dict:
+        """Parse a snapback configuration file.
+
+        Supports both bash-style ``KEY=value`` lines and rsnapshot-style
+        whitespace-separated directives. Unknown directives are rejected so
+        ``snapback configtest`` catches typos instead of silently ignoring them.
         """
-        Parse bash-style configuration file.
+        if _depth > 10:
+            raise ConfigError(f"include_conf nesting too deep at {config_path}")
 
-        Handles formats like:
-            DIRS='/path/one /path/two'
-            TARGETBASE="~/.Snapshots"
-            RSYNC_PARAMS='--max-size=1.5m'
+        parsed = {
+            "values": {},
+            "intervals": [],
+            "backup_points": [],
+            "excludes": [],
+            "includes": [],
+            "exclude_files": [],
+            "include_files": [],
+            "settings": {},
+        }
 
-        Args:
-            config_path: Path to config file
+        value_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 
-        Returns:
-            Dictionary of configuration values
-        """
-        config = {}
+        try:
+            with open(config_path, "r") as f:
+                lines = f.readlines()
+        except OSError as e:
+            raise ConfigError(f"Cannot read configuration file {config_path}: {e}")
 
-        # Pattern to match: KEY='value' or KEY="value" or KEY=value
-        pattern = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$')
+        base_dir = Path(config_path).parent
 
-        with open(config_path, "r") as f:
-            for line in f:
-                line = line.strip()
+        for lineno, raw_line in enumerate(lines, start=1):
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
 
-                # Skip comments and empty lines
-                if not line or line.startswith("#"):
-                    continue
+            # Bash-style KEY=value assignment
+            match = value_re.match(line)
+            if match:
+                key, value = match.groups()
+                value = value.strip()
+                if (
+                    value.startswith(("'", '"'))
+                    and value.endswith(("'", '"'))
+                    and len(value) >= 2
+                ):
+                    value = value[1:-1]
+                parsed["values"][key] = value
+                continue
 
-                match = pattern.match(line)
+            # Strip optional leading `export ` for shell-style lines
+            directive_line = line
+            if directive_line.startswith("export "):
+                directive_line = directive_line[len("export "):]
+                match = value_re.match(directive_line)
                 if match:
                     key, value = match.groups()
-
-                    # Strip whitespace and remove surrounding quotes
                     value = value.strip()
-                    if value.startswith(("'", '"')) and value.endswith(("'", '"')) and len(value) >= 2:
+                    if (
+                        value.startswith(("'", '"'))
+                        and value.endswith(("'", '"'))
+                        and len(value) >= 2
+                    ):
                         value = value[1:-1]
+                    parsed["values"][key] = value
+                    continue
 
-                    config[key] = value
+            try:
+                tokens = shlex.split(line, comments=False)
+            except ValueError as e:
+                raise ConfigError(f"{config_path}:{lineno}: cannot parse line: {e}")
+            if not tokens:
+                continue
 
-        return config
+            directive = tokens[0].lower()
+            args = tokens[1:]
+
+            def err(message: str, _lineno: int = lineno):
+                raise ConfigError(f"{config_path}:{_lineno}: {message}")
+
+            if directive in ("retain", "interval"):
+                if len(args) != 2:
+                    err("retain requires: retain <interval> <count>")
+                name, count = args
+                if not INTERVAL_NAME_RE.match(name):
+                    err(
+                        f"invalid interval name '{name}': use letters, digits and underscores only"
+                    )
+                try:
+                    count_int = int(count)
+                except ValueError:
+                    err(f"retain count must be an integer, got '{count}'")
+                if count_int < 1:
+                    err(f"retain count must be at least 1, got '{count}'")
+                parsed["intervals"].append((name, count_int))
+
+            elif directive == "backup":
+                if len(args) < 2:
+                    err("backup requires: backup <source> <destination> [options]")
+                source = args[0]
+                dest_token = args[1]
+                options = args[2:]
+                point = cls._parse_backup_point(source, dest_token, options, err)
+                parsed["backup_points"].append(point)
+
+            elif directive == "exclude":
+                if not args:
+                    err("exclude requires a pattern")
+                parsed["excludes"].extend(args)
+            elif directive == "include":
+                if not args:
+                    err("include requires a pattern")
+                parsed["includes"].extend(args)
+            elif directive == "exclude_file":
+                if not args:
+                    err("exclude_file requires a path")
+                parsed["exclude_files"].extend(args)
+            elif directive == "include_file":
+                if not args:
+                    err("include_file requires a path")
+                parsed["include_files"].extend(args)
+            elif directive == "lockfile":
+                if not args:
+                    err("lockfile requires a path or 'none'")
+                parsed["settings"]["lockfile"] = args[0]
+            elif directive == "use_lazy_deletes":
+                parsed["settings"]["use_lazy_deletes"] = cls._parse_bool(
+                    args, err, "use_lazy_deletes"
+                )
+            elif directive == "stop_on_stale_lockfile":
+                parsed["settings"]["stop_on_stale_lockfile"] = cls._parse_bool(
+                    args, err, "stop_on_stale_lockfile"
+                )
+            elif directive in ("retries", "rsync_numtries"):
+                if not args:
+                    err(f"{directive} requires a number")
+                try:
+                    value = int(args[0])
+                except ValueError:
+                    err(f"{directive} must be an integer, got '{args[0]}'")
+                if value < 1:
+                    err(f"{directive} must be at least 1")
+                parsed["settings"]["retries"] = value
+            elif directive in ("retry_wait", "rsync_wait_between_tries"):
+                if not args:
+                    err(f"{directive} requires a number of seconds")
+                try:
+                    value = float(args[0])
+                except ValueError:
+                    err(f"{directive} must be a number, got '{args[0]}'")
+                if value < 0:
+                    err(f"{directive} cannot be negative")
+                parsed["settings"]["retry_wait"] = value
+            elif directive == "logfile":
+                if not args:
+                    err("logfile requires a path")
+                parsed["settings"]["logfile"] = args[0]
+            elif directive == "cmd_cp":
+                if not args:
+                    err("cmd_cp requires a path or 'none'")
+                parsed["settings"]["cmd_cp"] = args[0]
+            elif directive == "cmd_rsync":
+                if not args:
+                    err("cmd_rsync requires a path")
+                parsed["settings"]["cmd_rsync"] = args[0]
+            elif directive == "include_conf":
+                if not args:
+                    err("include_conf requires a path")
+                include_path = Path(os.path.expanduser(args[0]))
+                if not include_path.is_absolute():
+                    include_path = (base_dir / include_path).resolve()
+                if not include_path.exists():
+                    err(f"included configuration not found: {include_path}")
+                sub = cls._parse_config_file(str(include_path), _depth + 1)
+                parsed["values"].update(sub["values"])
+                parsed["intervals"].extend(sub["intervals"])
+                parsed["backup_points"].extend(sub["backup_points"])
+                parsed["excludes"].extend(sub["excludes"])
+                parsed["includes"].extend(sub["includes"])
+                parsed["exclude_files"].extend(sub["exclude_files"])
+                parsed["include_files"].extend(sub["include_files"])
+                parsed["settings"].update(sub["settings"])
+            else:
+                err(f"unknown configuration directive: '{tokens[0]}'")
+
+        return parsed
+
+    @staticmethod
+    def _parse_bool(args: list, err, name: str) -> bool:
+        if not args:
+            err(f"{name} requires 0 or 1")
+        value = args[0]
+        if value in ("1", "yes", "true", "on"):
+            return True
+        if value in ("0", "no", "false", "off"):
+            return False
+        err(f"{name} must be 0 or 1, got '{value}'")
+
+    @classmethod
+    def _parse_backup_point(cls, source: str, dest_token: str, options: list, err) -> BackupPoint:
+        point = BackupPoint(source=source)
+
+        option_tokens: list[str] = []
+        if "=" in dest_token and dest_token.split("=", 1)[0].lstrip("+") in (
+            "exclude",
+            "include",
+            "exclude_file",
+            "rsync_args",
+            "rsync_long_args",
+            "rsync_short_args",
+        ):
+            # No explicit destination; destination defaults to source basename.
+            option_tokens = [dest_token, *options]
+            dest_raw = ""
+        else:
+            dest_raw = dest_token
+            option_tokens = options
+
+        point.dest = _normalize_dest(dest_raw, source)
+
+        for token in option_tokens:
+            if "=" not in token:
+                err(f"invalid backup option '{token}' (expected key=value)")
+            key, value = token.split("=", 1)
+            key = key.lstrip("+")
+            if key == "exclude":
+                point.excludes.extend([p for p in value.split(",") if p])
+            elif key == "include":
+                point.includes.extend([p for p in value.split(",") if p])
+            elif key == "exclude_file":
+                point.exclude_files.append(value)
+            elif key in ("rsync_args", "rsync_long_args", "rsync_short_args"):
+                point.rsync_args.extend(shlex.split(value))
+            else:
+                err(f"unknown backup option '{key}'")
+        return point
+
+    # ------------------------------------------------------------------
+    # Sample config
+    # ------------------------------------------------------------------
 
     @staticmethod
     def generate_sample_config(local: bool = False) -> str:
@@ -401,4 +938,22 @@ TARGETBASE='{home}/.Snapshots'
 #   --exclude=node_modules # Exclude node_modules directories
 #   --exclude=*.tmp        # Exclude .tmp files
 RSYNC_PARAMS='--max-size=1.5m'
+
+# Retention (snapshot counts per tier). Defaults shown:
+#retain hour 24
+#retain day 8
+#retain week 5
+#retain month 13
+
+# Optional rsnapshot-style backup points with explicit snapshot destinations.
+# Use these instead of DIRS when two sources share a directory name:
+#backup /home/{os.path.basename(home)}/Documents documents/
+#backup /srv/data/data srv-data/
+
+# Protection against overlapping runs
+#lockfile {home}/.Snapshots/.snapback.lock
+#use_lazy_deletes 1
+#retries 3
+#retry_wait 5
+#logfile {home}/.Snapshots/snapback.log
 """

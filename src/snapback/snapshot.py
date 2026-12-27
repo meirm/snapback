@@ -1,7 +1,18 @@
 """Snapshot management for snapback.
 
-This module handles the creation, rotation, and initialization of snapshots
-across four tiers: hourly, daily, weekly, and monthly.
+This module handles the creation, rotation, and initialization of snapshots.
+
+Rotation follows rsnapshot's model: intervals are an ordered list from most
+frequent to least frequent (see ``Config.intervals``). Every interval keeps
+``retain`` numbered slots (``hour-0`` .. ``hour-23``). Rotating an interval:
+
+1. removes (or, with ``use_lazy_deletes``, moves aside) the oldest slot,
+2. shifts the remaining slots up by one,
+3. for intervals other than the most frequent one, moves the oldest slot of the
+   previous interval into slot 0 — this is the only cross-tier promotion.
+
+The most frequent interval's slot 0 is (re)created from slot 1 with hard links
+by the backup operation, then updated with rsync.
 """
 
 import os
@@ -11,7 +22,16 @@ from pathlib import Path
 from typing import Optional
 
 from .config import Config
+from .log import log
 from .utils import safe_rmtree
+
+# CLI command names map onto the default interval names.
+BUILTIN_INTERVAL_ALIASES = {
+    "hourly": "hour",
+    "daily": "day",
+    "weekly": "week",
+    "monthly": "month",
+}
 
 
 class SnapshotManager:
@@ -25,6 +45,7 @@ class SnapshotManager:
         """
         self.config = config
         self.base_dir = Path(config.target_base)
+        self.pending_deletes: list[Path] = []
 
     @property
     def workspace_root(self) -> Optional[Path]:
@@ -37,239 +58,323 @@ class SnapshotManager:
             return Path(self.config.config_path).parent.resolve()
         return None
 
+    # ------------------------------------------------------------------
+    # Initialization
+    # ------------------------------------------------------------------
+
     def init_snapshots(self) -> None:
         """Initialize the complete snapshot directory structure.
 
-        Creates the full hierarchy:
-        - hour-0 through hour-23
-        - day-0 through day-7
-        - week-0 through week-4
-        - month-0 through month-12
+        Creates ``<interval>-0`` through ``<interval>-(retain-1)`` for every
+        configured interval. Default intervals are hour (24), day (8),
+        week (5), month (13).
         """
-        # Create base directory
         self.base_dir.mkdir(parents=True, exist_ok=True)
 
-        # Create hourly snapshots
-        for i in range(24):
-            (self.base_dir / f"hour-{i}").mkdir(exist_ok=True)
+        for name, retain in self.config.intervals:
+            for index in range(retain):
+                (self.base_dir / f"{name}-{index}").mkdir(exist_ok=True)
 
-        # Create daily snapshots
-        for i in range(8):
-            (self.base_dir / f"day-{i}").mkdir(exist_ok=True)
+    # ------------------------------------------------------------------
+    # Hard-link copies
+    # ------------------------------------------------------------------
 
-        # Create weekly snapshots
-        for i in range(5):
-            (self.base_dir / f"week-{i}").mkdir(exist_ok=True)
-
-        # Create monthly snapshots
-        for i in range(13):
-            (self.base_dir / f"month-{i}").mkdir(exist_ok=True)
+    def _cp_al_argv(self, src: Path, dst: Path) -> Optional[list[str]]:
+        """Return the ``cp -al`` command if it is enabled and available."""
+        if self.config.cmd_cp is not None:
+            cmd_cp = self.config.cmd_cp
+            if str(cmd_cp).lower() in ("none", "no", "off", "false", ""):
+                return None
+            cp_path = cmd_cp
+        else:
+            cp_path = shutil.which("cp")
+            if not cp_path:
+                return None
+        return [cp_path, "-a", "-l", str(src), str(dst)]
 
     def create_hard_link_copy(self, src: Path, dst: Path) -> None:
         """Create a hard-link copy of a directory tree.
 
-        This is equivalent to `cp -al src dst` in the original Bash script.
-        Only new files consume disk space; unchanged files are hard-linked.
+        Equivalent to ``cp -al src dst``. Uses the system ``cp`` when available
+        (it handles symlinks, sparse files and special files correctly) and
+        falls back to a Python implementation that preserves symlinks as
+        symlinks.
 
         Args:
             src: Source directory path
             dst: Destination directory path
+
+        Raises:
+            FileNotFoundError: If the source directory does not exist
         """
         if not src.exists():
             raise FileNotFoundError(f"Source directory does not exist: {src}")
 
-        # Create destination directory
-        dst.mkdir(parents=True, exist_ok=True)
+        # Prepare destination: an empty placeholder (from init) is removed so
+        # that `cp -al src dst` creates dst as a copy of src.
+        if dst.exists():
+            if dst.is_dir() and not any(dst.iterdir()):
+                dst.rmdir()
+            else:
+                log.warning(f"Warning: replacing existing destination: {dst}")
+                if dst.is_dir():
+                    safe_rmtree(dst, self.workspace_root)
+                else:
+                    dst.unlink()
 
-        # Walk through source directory without following symlinks
+        dst.parent.mkdir(parents=True, exist_ok=True)
+
+        argv = self._cp_al_argv(src, dst)
+        if argv:
+            try:
+                result = subprocess.run(argv, capture_output=True, text=True)
+                failure = (
+                    result.stderr.strip() or f"exit code {result.returncode}"
+                ) if result.returncode != 0 else ""
+            except OSError as e:
+                result = None
+                failure = str(e)
+            if result is not None and result.returncode == 0 and dst.exists():
+                return
+            log.warning(
+                f"Warning: cp -al failed for {src}, falling back to built-in copy: {failure}"
+            )
+            if dst.exists():
+                # Remove a partial copy before falling back
+                if dst.is_dir():
+                    safe_rmtree(dst, self.workspace_root)
+                else:
+                    dst.unlink()
+
+        self._hardlink_copy_python(src, dst)
+
+    def _hardlink_copy_python(self, src: Path, dst: Path) -> None:
+        """Hard-link copy that preserves symlinks and directory metadata."""
+        dst.mkdir(parents=True, exist_ok=True)
+        dirs_to_fix: list[tuple[Path, Path]] = [(src, dst)]
+
         for root, dirs, files in os.walk(src, followlinks=False):
             src_root = Path(root)
             rel_path = src_root.relative_to(src)
-            dst_root = dst / rel_path
+            dst_root = dst / rel_path if str(rel_path) != "." else dst
 
-            # Create directories
-            for dir_name in dirs:
-                (dst_root / dir_name).mkdir(exist_ok=True)
+            # Symlinked directories are listed in `dirs` but not descended into:
+            # recreate them as symlinks instead of empty directories.
+            for dir_name in list(dirs):
+                src_dir = src_root / dir_name
+                dst_dir = dst_root / dir_name
+                if src_dir.is_symlink():
+                    link_target = os.readlink(src_dir)
+                    if dst_dir.is_symlink() or dst_dir.exists():
+                        dst_dir.unlink()
+                    os.symlink(link_target, dst_dir)
+                    dirs.remove(dir_name)
+                    continue
+                dst_dir.mkdir(exist_ok=True)
+                dirs_to_fix.append((src_dir, dst_dir))
 
-            # Create hard links for files
             for file_name in files:
                 src_file = src_root / file_name
                 dst_file = dst_root / file_name
+                self._copy_entry(src_file, dst_file)
 
-                # Remove destination if it exists
-                if dst_file.exists():
-                    dst_file.unlink()
+        # Directory metadata (mode/times) is applied last, deepest first.
+        for src_dir, dst_dir in reversed(dirs_to_fix):
+            try:
+                if not src_dir.is_symlink():
+                    shutil.copystat(src_dir, dst_dir, follow_symlinks=False)
+            except OSError:
+                pass
 
-                try:
-                    # Create hard link
-                    os.link(src_file, dst_file)
-                except (OSError, PermissionError) as e:
-                    # If hard link fails, copy the file
-                    print(f"Warning: Could not hard link {src_file}, copying instead: {e}")
-                    shutil.copy2(src_file, dst_file)
+    def _copy_entry(self, src_file: Path, dst_file: Path) -> None:
+        """Recreate a single entry: symlink as symlink, everything else hard-linked."""
+        if dst_file.is_symlink() or dst_file.exists():
+            dst_file.unlink()
 
-    def rotate_hourly(self, dry_run: bool = False) -> None:
-        """Rotate hourly snapshots.
-
-        hour-23 is deleted, hour-22 becomes hour-23, ..., hour-0 becomes hour-1.
-        A new hour-0 will be created by the backup operation.
-
-        Args:
-            dry_run: If True, only print what would be done
-        """
-        if dry_run:
-            print("DRY RUN: Would rotate hourly snapshots")
-            for i in range(23, 0, -1):
-                print(f"  {self.base_dir}/hour-{i-1} -> {self.base_dir}/hour-{i}")
+        if src_file.is_symlink():
+            os.symlink(os.readlink(src_file), dst_file)
+            try:
+                shutil.copystat(src_file, dst_file, follow_symlinks=False)
+            except OSError:
+                pass
             return
 
-        # Delete oldest snapshot (hour-23)
-        hour_23 = self.base_dir / "hour-23"
-        if hour_23.exists():
-            safe_rmtree(hour_23, self.workspace_root)
+        try:
+            os.link(src_file, dst_file, follow_symlinks=False)
+        except (OSError, PermissionError) as e:
+            log.warning(f"Warning: Could not hard link {src_file}, copying instead: {e}")
+            shutil.copy2(src_file, dst_file, follow_symlinks=False)
 
-        # Rotate snapshots (in reverse order to avoid overwriting)
-        for i in range(22, -1, -1):
-            src = self.base_dir / f"hour-{i}"
-            dst = self.base_dir / f"hour-{i+1}"
-            if src.exists():
+    # ------------------------------------------------------------------
+    # Rotation
+    # ------------------------------------------------------------------
+
+    def resolve_interval(self, interval: str) -> str:
+        """Resolve an interval name or CLI alias to a configured interval name.
+
+        Raises:
+            ValueError: If the interval is not configured.
+        """
+        names = self.config.interval_names
+        if interval in names:
+            return interval
+        alias = BUILTIN_INTERVAL_ALIASES.get(interval)
+        if alias and alias in names:
+            return alias
+        raise ValueError(
+            f"Interval '{interval}' is not configured. Configured intervals: "
+            f"{', '.join(names)} (use 'retain <name> <count>' in the config file)"
+        )
+
+    def _slot(self, interval: str, index: int) -> Path:
+        return self.base_dir / f"{interval}-{index}"
+
+    def _retire_oldest(self, interval: str, index: int, dry_run: bool) -> None:
+        """Delete (or move aside for lazy deletion) the oldest snapshot slot."""
+        oldest = self._slot(interval, index)
+        if not oldest.exists():
+            return
+
+        if dry_run:
+            if self.config.use_lazy_deletes:
+                log.info(f"DRY RUN: Would move aside {oldest} for lazy deletion")
+            else:
+                log.info(f"DRY RUN: Would delete {oldest}")
+            return
+
+        if self.config.use_lazy_deletes:
+            aside = self.base_dir / f"_delete.{os.getpid()}.{interval}-{index}"
+            if aside.exists():
+                safe_rmtree(aside, self.workspace_root)
+            oldest.rename(aside)
+            self.pending_deletes.append(aside)
+            log.info(f"Moved aside for deferred deletion: {aside}")
+        else:
+            safe_rmtree(oldest, self.workspace_root)
+
+    def rotate_interval(self, interval: str, dry_run: bool = False) -> None:
+        """Rotate a single interval.
+
+        Removes the oldest slot, shifts every remaining slot up by one, and — for
+        intervals that are not the most frequent — promotes the oldest slot of
+        the previous interval into slot 0.
+
+        Args:
+            interval: Interval name (e.g. ``hour``, ``day`` or a custom name).
+            dry_run: If True, only print what would be done.
+
+        Raises:
+            ValueError: If the interval is not configured.
+        """
+        name = self.resolve_interval(interval)
+        names = self.config.interval_names
+        index = names.index(name)
+        retain = self.config.retain_for(name)
+        max_index = retain - 1
+
+        if dry_run:
+            log.info(f"DRY RUN: Would rotate interval '{name}' ({retain} slots)")
+
+        # 1. Oldest slot: delete or move aside
+        self._retire_oldest(name, max_index, dry_run)
+
+        # 2. Shift slots up: max-1 -> max, ..., 0 -> 1
+        if max_index > 0:
+            for slot in range(max_index - 1, -1, -1):
+                src = self._slot(name, slot)
+                dst = self._slot(name, slot + 1)
+                if not src.exists():
+                    continue
+                if dry_run:
+                    log.info(f"  {src} -> {dst}")
+                    continue
+                if dst.exists():
+                    if dst.is_dir() and not any(dst.iterdir()):
+                        dst.rmdir()
+                    else:
+                        safe_rmtree(dst, self.workspace_root)
                 src.rename(dst)
+
+        # 3. Promote the oldest slot of the previous (more frequent) interval
+        if index > 0:
+            prev_name = names[index - 1]
+            prev_retain = self.config.retain_for(prev_name)
+            promote_from = self._slot(prev_name, prev_retain - 1)
+            promote_to = self._slot(name, 0)
+            if promote_from.exists():
+                if dry_run:
+                    log.info(f"  {promote_from} -> {promote_to}")
+                else:
+                    if promote_to.exists():
+                        if promote_to.is_dir() and not any(promote_to.iterdir()):
+                            promote_to.rmdir()
+                        else:
+                            safe_rmtree(promote_to, self.workspace_root)
+                    promote_from.rename(promote_to)
+
+    def rotate(self, interval: str, dry_run: bool = False) -> None:
+        """Alias for :meth:`rotate_interval`."""
+        self.rotate_interval(interval, dry_run=dry_run)
+
+    def cleanup_deleted(self, dry_run: bool = False) -> None:
+        """Remove snapshots that were moved aside by lazy deletion."""
+        pending = list(self.pending_deletes)
+        self.pending_deletes.clear()
+        for path in pending:
+            if not path.exists():
+                continue
+            if dry_run:
+                log.info(f"DRY RUN: Would delete {path}")
+                continue
+            log.info(f"Deleting deferred snapshot: {path}")
+            safe_rmtree(path, self.workspace_root)
+
+    def cleanup_stale_deletes(self, dry_run: bool = False) -> list[Path]:
+        """Remove leftover ``_delete.*`` directories from earlier runs.
+
+        Only call this after a successful backup, otherwise a failed run's
+        preserved oldest snapshot would be destroyed.
+        """
+        removed: list[Path] = []
+        if not self.base_dir.exists():
+            return removed
+        for item in self.base_dir.iterdir():
+            if item.is_dir() and item.name.startswith("_delete."):
+                removed.append(item)
+                if dry_run:
+                    log.info(f"DRY RUN: Would delete stale deferred snapshot {item}")
+                else:
+                    log.info(f"Deleting stale deferred snapshot: {item}")
+                    safe_rmtree(item, self.workspace_root)
+        return removed
+
+    # Backwards-compatible tier wrappers
+    def rotate_hourly(self, dry_run: bool = False) -> None:
+        """Rotate the hourly snapshots."""
+        self.rotate_interval("hour", dry_run=dry_run)
 
     def rotate_daily(self, dry_run: bool = False) -> None:
-        """Rotate daily snapshots.
-
-        hour-23 becomes day-0, day-7 is promoted to weekly rotation,
-        and intermediate days shift up.
-
-        Args:
-            dry_run: If True, only print what would be done
-        """
-        if dry_run:
-            print("DRY RUN: Would rotate daily snapshots")
-            print(f"  {self.base_dir}/day-7 -> weekly rotation")
-            for i in range(6, -1, -1):
-                print(f"  {self.base_dir}/day-{i} -> {self.base_dir}/day-{i+1}")
-            print(f"  {self.base_dir}/hour-23 -> {self.base_dir}/day-0")
-            return
-
-        # Promote day-7 to weekly (handled by weekly rotation)
-        # Delete day-7 if weekly rotation hasn't consumed it
-        day_7 = self.base_dir / "day-7"
-        if day_7.exists() and not (self.base_dir / "week-0").exists():
-            # Create week-0 from day-7
-            day_7.rename(self.base_dir / "week-0")
-        elif day_7.exists():
-            safe_rmtree(day_7, self.workspace_root)
-
-        # Rotate daily snapshots (in reverse order)
-        for i in range(6, -1, -1):
-            src = self.base_dir / f"day-{i}"
-            dst = self.base_dir / f"day-{i+1}"
-            if src.exists():
-                src.rename(dst)
-
-        # Promote hour-23 to day-0
-        hour_23 = self.base_dir / "hour-23"
-        if hour_23.exists():
-            hour_23.rename(self.base_dir / "day-0")
+        """Rotate the daily snapshots and promote the oldest hourly one."""
+        self.rotate_interval("day", dry_run=dry_run)
 
     def rotate_weekly(self, dry_run: bool = False) -> None:
-        """Rotate weekly snapshots.
-
-        day-7 becomes week-0, week-4 is promoted to monthly rotation,
-        and intermediate weeks shift up.
-
-        Args:
-            dry_run: If True, only print what would be done
-        """
-        if dry_run:
-            print("DRY RUN: Would rotate weekly snapshots")
-            print(f"  {self.base_dir}/week-4 -> monthly rotation")
-            for i in range(3, -1, -1):
-                print(f"  {self.base_dir}/week-{i} -> {self.base_dir}/week-{i+1}")
-            print(f"  {self.base_dir}/day-7 -> {self.base_dir}/week-0")
-            return
-
-        # Promote week-4 to monthly (handled by monthly rotation)
-        # Delete week-4 if monthly rotation hasn't consumed it
-        week_4 = self.base_dir / "week-4"
-        if week_4.exists() and not (self.base_dir / "month-0").exists():
-            # Create month-0 from week-4
-            week_4.rename(self.base_dir / "month-0")
-        elif week_4.exists():
-            safe_rmtree(week_4, self.workspace_root)
-
-        # Rotate weekly snapshots (in reverse order)
-        for i in range(3, -1, -1):
-            src = self.base_dir / f"week-{i}"
-            dst = self.base_dir / f"week-{i+1}"
-            if src.exists():
-                src.rename(dst)
-
-        # Promote day-7 to week-0 using hard links
-        day_7 = self.base_dir / "day-7"
-        if day_7.exists():
-            # Use cp -al equivalent (hard link copy) instead of mv
-            # This preserves day-7 for the daily rotation
-            week_0 = self.base_dir / "week-0"
-            if week_0.exists():
-                safe_rmtree(week_0, self.workspace_root)
-            self.create_hard_link_copy(day_7, week_0)
+        """Rotate the weekly snapshots and promote the oldest daily one."""
+        self.rotate_interval("week", dry_run=dry_run)
 
     def rotate_monthly(self, dry_run: bool = False) -> None:
-        """Rotate monthly snapshots.
+        """Rotate the monthly snapshots and promote the oldest weekly one."""
+        self.rotate_interval("month", dry_run=dry_run)
 
-        week-4 becomes month-0, month-12 is deleted,
-        and intermediate months shift up.
-
-        Args:
-            dry_run: If True, only print what would be done
-        """
-        if dry_run:
-            print("DRY RUN: Would rotate monthly snapshots")
-            print(f"  Deleting {self.base_dir}/month-12")
-            for i in range(11, -1, -1):
-                print(f"  {self.base_dir}/month-{i} -> {self.base_dir}/month-{i+1}")
-            print(f"  {self.base_dir}/week-4 -> {self.base_dir}/month-0")
-            return
-
-        # Delete oldest snapshot (month-12)
-        month_12 = self.base_dir / "month-12"
-        if month_12.exists():
-            safe_rmtree(month_12, self.workspace_root)
-
-        # Rotate monthly snapshots (in reverse order)
-        for i in range(11, -1, -1):
-            src = self.base_dir / f"month-{i}"
-            dst = self.base_dir / f"month-{i+1}"
-            if src.exists():
-                src.rename(dst)
-
-        # Promote week-4 to month-0
-        week_4 = self.base_dir / "week-4"
-        if week_4.exists():
-            week_4.rename(self.base_dir / "month-0")
+    # ------------------------------------------------------------------
+    # Inspection
+    # ------------------------------------------------------------------
 
     def snapshot_exists(self, snapshot_name: str) -> bool:
-        """Check if a snapshot exists.
-
-        Args:
-            snapshot_name: Name of the snapshot (e.g., 'hour-1', 'day-0')
-
-        Returns:
-            True if the snapshot directory exists
-        """
+        """Check if a snapshot exists."""
         return (self.base_dir / snapshot_name).exists()
 
     def get_snapshot_path(self, snapshot_name: str) -> Path:
-        """Get the full path to a snapshot.
-
-        Args:
-            snapshot_name: Name of the snapshot (e.g., 'hour-1', 'day-0')
-
-        Returns:
-            Path object for the snapshot directory
-        """
+        """Get the full path to a snapshot."""
         return self.base_dir / snapshot_name
 
     @staticmethod
@@ -286,7 +391,7 @@ class SnapshotManager:
             return False
 
     def list_snapshots(self, include_empty: bool = True) -> list[str]:
-        """List available snapshots.
+        """List available rotation snapshots.
 
         Args:
             include_empty: When False, skip the empty placeholder directories that
@@ -300,14 +405,19 @@ class SnapshotManager:
 
         snapshots = []
         for item in self.base_dir.iterdir():
-            if item.is_dir() and (
-                item.name.startswith("hour-")
-                or item.name.startswith("day-")
-                or item.name.startswith("week-")
-                or item.name.startswith("month-")
-            ):
+            if item.is_dir() and self.config.is_interval_snapshot(item.name):
                 if not include_empty and not self._has_content(item):
                     continue
                 snapshots.append(item.name)
 
         return sorted(snapshots)
+
+    def list_deferred_deletes(self) -> list[Path]:
+        """List leftover lazy-delete directories."""
+        if not self.base_dir.exists():
+            return []
+        return sorted(
+            item
+            for item in self.base_dir.iterdir()
+            if item.is_dir() and item.name.startswith("_delete.")
+        )
