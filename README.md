@@ -45,7 +45,7 @@
 
 Unlike traditional backup systems that create full copies of your data, snapback leverages hard links to store only the changed files, dramatically reducing storage requirements while maintaining instant access to every snapshot. All backups are stored as regular directories with human-readable filenames—no proprietary formats, no databases, no compression archives.
 
-The modern Python 3.10+ implementation features comprehensive testing (376 tests, including a real-binary integration lane), proper error handling, and easy installation via pip/uv. Whether you're a developer protecting working directories, a sysadmin managing servers, or a power user running a home NAS, snapback provides a transparent, reliable, and efficient backup solution that Just Works™.
+The modern Python 3.10+ implementation features comprehensive testing (408 tests, including a real-binary integration lane), proper error handling, and easy installation via pip/uv. Whether you're a developer protecting working directories, a sysadmin managing servers, or a power user running a home NAS, snapback provides a transparent, reliable, and efficient backup solution that Just Works™.
 
 ## Why snapback?
 
@@ -1442,7 +1442,7 @@ The Python implementation consists of ten core modules in `src/snapback/`:
 ### Benefits of Python Implementation
 
 1. **Better Error Handling**: Clear, informative error messages with proper exception handling
-2. **Comprehensive Testing**: 376 tests with pytest, including real-binary integration tests
+2. **Comprehensive Testing**: 408 tests with pytest, including real-binary integration tests
 3. **Modern Packaging**: Installable via pip/uv with proper dependency management
 4. **Type Safety**: Python type hints throughout codebase for better IDE support
 5. **Maintainability**: Modular code structure with clear separation of concerns
@@ -1451,7 +1451,7 @@ The Python implementation consists of ten core modules in `src/snapback/`:
 
 ### Testing
 
-The test suite includes 376 tests (unit + integration) covering:
+The test suite includes 408 tests (unit + integration) covering:
 
 - Configuration loading, directives, validation and `configtest`
 - `sync_first` staging, promotion and failure handling
@@ -1569,8 +1569,28 @@ unique restore/project-local features. All changes are additive; existing
 - **Operations**: `snapback configtest` (and `--json`), `logfile`, rsync
   retries (`retries`/`retry_wait`), `snapback du`, `snapback report`,
   `snapback diff-snapshots`, global `-v/-V/-D/-q` flags.
-- **Testing**: 376 tests including an `integration` lane running real
+- **Testing**: 408 tests including an `integration` lane running real
   `rsync`/`cp` on Linux and macOS CI.
+
+### Version 2.2.1 Fixes
+
+Data-safety and diagnostics release (see `release_notes_v2.2.1.md` and
+`docs/rsnapshot-open-pr-triage.md`):
+
+- **`link_dest 1` is now the default** (rsnapshot #344): avoids GNU rsync
+  propagating metadata-only changes into older snapshots through shared inodes.
+  Set `link_dest 0` for the old `cp -al` behaviour (`configtest` warns).
+- **Atomic `snapback sync`** (rsnapshot #42): all modes stage in `.sync.new` and
+  swap on success; a failed sync keeps the previous `.sync` and `hourly` refuses
+  to rotate without a completed sync.
+- **Rotation guard** (rsnapshot #141): higher intervals skip rotation with a
+  warning when the previous interval's oldest slot is missing/empty; opt out
+  with `rotate_empty_intervals 1`.
+- **Diagnostics & hard-link handling** (rsnapshot #377/#350/#316): rsync and
+  script/recovery failures include captured stderr/stdout; hard-link copy
+  failures are caught cleanly; `configtest`/`init` probe `TARGETBASE` for
+  writability, hard-link support and case sensitivity; new `cmd_cp copy` allows
+  full copies on filesystems without hard links.
 
 ## Container Testing
 

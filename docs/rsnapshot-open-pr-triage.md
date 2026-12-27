@@ -5,6 +5,11 @@
 `github.com/rsnapshot/rsnapshot`, checked against snapback 2.2.0
 (`master` at `8837147`).
 
+**Implementation status:** WP1–WP4 implemented in **2.2.1** (commits
+`b936917` link_dest default, `a00b40c` atomic sync, `0e903ca`/`77f69b6` rotation
+guard, `a2909f7` diagnostics/fs probe/cmd_cp copy). WP5–WP7 remain planned for
+2.3.0.
+
 **Question answered:** *Do we share the same bugs?* — Yes for 7 items (2 of them
 data/behaviour-affecting in default configurations), partially for 2, and no for
 the rest. Details and a phased remediation plan follow.
@@ -290,14 +295,14 @@ directory include loads all files deterministically.
 
 | WP | Issue(s) | Priority | Est. | Release |
 |---|---|---|---|---|
-| WP1 | #344 metadata/permissions via `cp -al` | P0 | 1 d | 2.2.1 |
-| WP2 | #42 partial `sync` staging | P0 | ½ d | 2.2.1 |
-| WP3 | #141 destructive repeated rotation | P0 | ½ d | 2.2.1 |
-| WP4 | #377/#350/#316 diagnostics + fs probe + failure handling | P1 | 1 d | 2.2.1 |
-| WP5 | #327 per-point quoting | P1 | ½ d | 2.3.0 |
-| WP6 | #330/#151 include_conf overrides + dirs | P2 | ½ d | 2.3.0 |
-| WP7 | #333/#324/#16/#258/#99 small parity fixes | P2 | ½ d | 2.3.0 |
-| WP8 | docs + release | P2 | ½ d | both |
+| WP1 | #344 metadata/permissions via `cp -al` | P0 | 1 d | 2.2.1 — **done** (`b936917`) |
+| WP2 | #42 partial `sync` staging | P0 | ½ d | 2.2.1 — **done** (`a00b40c`) |
+| WP3 | #141 destructive repeated rotation | P0 | ½ d | 2.2.1 — **done** (`0e903ca`, `77f69b6`) |
+| WP4 | #377/#350/#316 diagnostics + fs probe + failure handling | P1 | 1 d | 2.2.1 — **done** (`a2909f7`) |
+| WP5 | #327 per-point quoting | P1 | ½ d | 2.3.0 — pending |
+| WP6 | #330/#151 include_conf overrides + dirs | P2 | ½ d | 2.3.0 — pending |
+| WP7 | #333/#324/#16/#258/#99 small parity fixes | P2 | ½ d | 2.3.0 — pending |
+| WP8 | docs + release | P2 | ½ d | 2.2.1 done; 2.3.0 pending |
 
 **Total:** ~4½–5 focused days. WP1–WP3 are the ones that can lose or corrupt
 data today and should go first.
@@ -321,16 +326,12 @@ data today and should go first.
 
 ## 7. Open questions for review
 
-1. **WP1 default flip:** make `link_dest` the default (behaviour change) or keep
-   `cp -al` default with a loud `configtest`/README warning? Recommendation:
-   flip the default; explicit `link_dest 0` preserves old behaviour.
-2. **WP3 semantics:** when the promotion source is missing, should the command
-   exit 0 with a warning (no-op) or exit non-zero? Recommendation: exit 0 with a
-   warning (cron stays quiet and no data is lost), plus
-   `rotate_empty_intervals 1` for forcing rotation.
-3. **WP4 `cmd_cp copy`:** add an explicit "allow full copies when hard links are
-   unsupported" mode, or keep refusing? Recommendation: add `cmd_cp copy`
-   escape hatch, default remains hard-link-only.
+1. **WP1 default flip:** *resolved* — `link_dest` is now the default; explicit
+   `link_dest 0` preserves the old `cp -al` behaviour with a configtest warning.
+2. **WP3 semantics:** *resolved* — exit 0 with a warning (no-op, no data loss);
+   `rotate_empty_intervals 1` forces rotation.
+3. **WP4 `cmd_cp copy`:** *resolved* — `cmd_cp copy` allows full copies;
+   `cmd_cp none` (and auto) remain hard-link-only and fail clearly.
 4. **WP6 duplicate `retain`:** last-wins silently or warn? Recommendation:
    warn on duplicate within one file, last-wins quietly for `include_conf`
    overrides (matches #330 expectation).
