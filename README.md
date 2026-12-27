@@ -471,8 +471,13 @@ git commit -m "Add AI-generated feature"
 
 See **[docs/agentic-development.md](docs/agentic-development.md)** for comprehensive guide on using snapback with AI agents, development workflows, and detailed explanation of hard links and git interaction.
 
-Agents can load **[skills/snapback-project-snapshots/SKILL.md](skills/snapback-project-snapshots/SKILL.md)** —
-setup, the checkpoint loop, which restore to choose, and how to verify one.
+Agents can load two skills from this repository:
+
+- **[skills/snapback-setup/SKILL.md](skills/snapback-setup/SKILL.md)** — guided
+  first-time setup: local vs global mode, config templates, validation, first
+  backup, scheduling, and `configtest` troubleshooting.
+- **[skills/snapback-project-snapshots/SKILL.md](skills/snapback-project-snapshots/SKILL.md)** —
+  the ongoing checkpoint loop, which restore to choose, and how to verify one.
 
 ## Configuration
 

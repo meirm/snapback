@@ -8,7 +8,7 @@ platforms: [macos, linux]
 metadata:
   hermes:
     tags: [snapshots, rollback, backups, agentic-workflows]
-    related_skills: [project-snapshot-backups]
+    related_skills: [snapback-setup, project-snapshot-backups]
 ---
 
 # Taking and restoring project snapshots with snapback
