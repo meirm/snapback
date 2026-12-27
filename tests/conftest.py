@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from fakebin import make_shim as _make_shim
+from fakebin import path_with_shims
 from snapback.config import Config
 
 
@@ -209,3 +211,39 @@ def env_config_path(temp_dir, monkeypatch):
     config_path = temp_dir / ".snapshotrc"
     monkeypatch.setenv("SNAPSHOTRC", str(config_path))
     return config_path
+
+
+@pytest.fixture
+def shim_dir(tmp_path, monkeypatch):
+    """Create a directory of fake binaries and prepend it to PATH.
+
+    Yields:
+        Path to the shim directory.
+    """
+    directory = tmp_path / "shims"
+    directory.mkdir()
+    monkeypatch.setenv("PATH", path_with_shims(directory))
+    return directory
+
+
+@pytest.fixture
+def make_shim(shim_dir):
+    """Return a helper that creates a logging shim inside ``shim_dir``."""
+
+    def _factory(name: str, **kwargs) -> Path:
+        return _make_shim(shim_dir, name, **kwargs)
+
+    return _factory
+
+
+@pytest.fixture
+def real_rsync():
+    """Skip the test unless a real rsync binary is available.
+
+    Returns:
+        Path to the rsync binary.
+    """
+    path = shutil.which("rsync")
+    if not path:
+        pytest.skip("rsync is not installed")
+    return path

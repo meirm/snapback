@@ -46,6 +46,9 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
+markers = [
+    "integration: tests that run real system binaries (rsync, cp) rather than mocks",
+]
 addopts = [
     "--strict-markers",
     "--strict-config",
