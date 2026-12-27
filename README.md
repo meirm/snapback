@@ -27,6 +27,7 @@
 - [Usage Examples](#usage-examples)
 - [Automated Backups with Cron](#automated-backups-with-cron)
 - [Utility Scripts](#utility-scripts)
+- [Disk Usage and Change Reports](#disk-usage-and-change-reports)
 - [How It Works](#how-it-works)
 - [Python Implementation](#python-implementation)
 - [Container Testing](#container-testing)
@@ -44,7 +45,7 @@
 
 Unlike traditional backup systems that create full copies of your data, snapback leverages hard links to store only the changed files, dramatically reducing storage requirements while maintaining instant access to every snapshot. All backups are stored as regular directories with human-readable filenames—no proprietary formats, no databases, no compression archives.
 
-The modern Python 3.10+ implementation features comprehensive testing (274 unit tests), proper error handling, and easy installation via pip/uv. Whether you're a developer protecting working directories, a sysadmin managing servers, or a power user running a home NAS, snapback provides a transparent, reliable, and efficient backup solution that Just Works™.
+The modern Python 3.10+ implementation features comprehensive testing (376 tests, including a real-binary integration lane), proper error handling, and easy installation via pip/uv. Whether you're a developer protecting working directories, a sysadmin managing servers, or a power user running a home NAS, snapback provides a transparent, reliable, and efficient backup solution that Just Works™.
 
 ## Why snapback?
 
@@ -242,39 +243,7 @@ snapback recover --keep-existing hour-2  # restore only what is missing
 snapback recover hour-2                  # full rollback of the tracked tree
 ```
 
-#### Disk Usage and Change Reports
-
-```bash
-# Size of every snapshot slot, with hard links counted once
-snapback du
-
-# Size of one snapshot (broken down per backup point destination)
-snapback du day-0
-
-# Size of one backup point across all snapshots
-snapback du --dest host/etc
-
-# Added / changed / deleted files between the two newest snapshots
-snapback report
-
-# Explicit pair (newer, older) and machine-readable output
-snapback report hour-0 hour-1 --json
-snapback du --json
-```
-
-- `du` reports both **apparent** size (`st_size`) and **disk** size
-  (`st_blocks * 512`). Within a snapshot, hard links are counted once; the
-  "Unique" total counts each inode once across all snapshots (the space the
-  whole tree really uses), while "Sum of snapshots" adds the per-snapshot
-  totals (what a full copy of each would be).
-- `report` compares two snapshots file-by-file using inodes for a fast
-  unchanged check, then size+mtime, and prints counts and byte totals for
-  added, changed, deleted and unchanged files.
-- Internal directories (`_delete.*`, `.sync`, `.sync.new`, `.sync.old`, `tmp`)
-  and empty placeholders are ignored. Both commands are read-only and take no
-  lock.
-
-## How It Works
+### How It Works
 
 When you run `snapback init` in a git repository:
 
@@ -1211,6 +1180,38 @@ This opens your configured diff tool showing the differences between your curren
 
 **Tip**: Use `snapls <filename>` first to see which snapshots contain the file, then use `snapdiff` to compare specific versions.
 
+## Disk Usage and Change Reports
+
+```bash
+# Size of every snapshot slot, with hard links counted once
+snapback du
+
+# Size of one snapshot (broken down per backup point destination)
+snapback du day-0
+
+# Size of one backup point across all snapshots
+snapback du --dest host/etc
+
+# Added / changed / deleted files between the two newest snapshots
+snapback report
+
+# Explicit pair (newer, older) and machine-readable output
+snapback report hour-0 hour-1 --json
+snapback du --json
+```
+
+- `du` reports both **apparent** size (`st_size`) and **disk** size
+  (`st_blocks * 512`). Within a snapshot, hard links are counted once; the
+  "Unique" total counts each inode once across all snapshots (the space the
+  whole tree really uses), while "Sum of snapshots" adds the per-snapshot
+  totals (what a full copy of each would be).
+- `report` compares two snapshots file-by-file using inodes for a fast
+  unchanged check, then size+mtime, and prints counts and byte totals for
+  added, changed, deleted and unchanged files.
+- Internal directories (`_delete.*`, `.sync`, `.sync.new`, `.sync.old`, `tmp`)
+  and empty placeholders are ignored. Both commands are read-only and take no
+  lock.
+
 ## How It Works
 
 ### Retention System
@@ -1342,7 +1343,7 @@ snapback 2.0 is a complete rewrite in Python 3.10+, replacing the original Bash 
 
 ### Architecture
 
-The Python implementation consists of nine core modules in `src/snapback/`:
+The Python implementation consists of ten core modules in `src/snapback/`:
 
 - **cli.py** (625 lines) - Command-line interface with argparse
   - Modern subcommand-based CLI (like git, docker)
@@ -1356,8 +1357,10 @@ The Python implementation consists of nine core modules in `src/snapback/`:
   - Environment variable support (`$SNAPSHOTRC`), `include_conf`, sample generation
 
 - **backup.py** - Backup operations
-  - rsync orchestration for any configured interval
+  - rsync orchestration for any configured interval, sync_first staging,
+    link_dest and remote (ssh) points
   - Backup points with explicit destinations and per-source filters
+  - Hooks: `cmd_preexec`/`cmd_postexec`, `backup_exec`, `backup_script`
   - Retries, failure tracking and non-zero exit propagation
   - Dry-run mode support
 
@@ -1368,7 +1371,11 @@ The Python implementation consists of nine core modules in `src/snapback/`:
 
 - **lock.py** - PID lockfile with stale-lock detection
 
-- **log.py** - Logger mirroring output to an optional `logfile`
+- **log.py** - Logger with verbosity levels (`-v/-V/-D`), quiet mode and an
+  optional `logfile`
+
+- **report.py** - Inode-aware disk usage (`du`) and snapshot change reports
+  (`report`)
 
 - **recovery.py** - Recovery and tagging
   - Full recovery (`recover`) and selective recovery (`undel`)
@@ -1388,7 +1395,7 @@ The Python implementation consists of nine core modules in `src/snapback/`:
 ### Benefits of Python Implementation
 
 1. **Better Error Handling**: Clear, informative error messages with proper exception handling
-2. **Comprehensive Testing**: 274 unit tests with pytest
+2. **Comprehensive Testing**: 376 tests with pytest, including real-binary integration tests
 3. **Modern Packaging**: Installable via pip/uv with proper dependency management
 4. **Type Safety**: Python type hints throughout codebase for better IDE support
 5. **Maintainability**: Modular code structure with clear separation of concerns
@@ -1397,7 +1404,7 @@ The Python implementation consists of nine core modules in `src/snapback/`:
 
 ### Testing
 
-The test suite includes 274 comprehensive unit tests covering:
+The test suite includes 376 tests (unit + integration) covering:
 
 - Configuration loading, directives, validation and `configtest`
 - `sync_first` staging, promotion and failure handling
@@ -1407,7 +1414,10 @@ The test suite includes 274 comprehensive unit tests covering:
 - Hard-link copies with symlink preservation and `cp -al` fallback
 - Recovery operations (full and selective), tags and deletion
 - Edge cases, error conditions and exit codes
-- Command-line interface
+- Command-line interface, verbosity flags and JSON outputs
+- Remote/SSH command building and end-to-end backup via a local ssh shim
+- rsnapshot configuration compatibility
+- `du` / `report` accounting and change detection
 
 Run tests with:
 
@@ -1482,6 +1492,38 @@ snapback recover hour-1
 - Same recovery mechanisms
 
 The only breaking change is command syntax (flags → subcommands), which provides better UX following modern CLI conventions.
+
+### Version 2.2 Additions
+
+Version 2.2.0 closes the feature gap with rsnapshot while keeping snapback's
+unique restore/project-local features. All changes are additive; existing
+`DIRS`/`TARGETBASE`/`RSYNC_PARAMS` configurations keep working.
+
+- **Generic retention intervals**: `retain <name> <count>` (ordered, custom
+  names via `snapback run <name>`); rotation rewritten to one ordered list with
+  move-based promotion and no duplicate promotions.
+- **Locking**: lockfile with PID + stale detection (`lockfile`,
+  `stop_on_stale_lockfile`) on all mutating commands.
+- **Lazy deletes**: `use_lazy_deletes 1` keeps the oldest slot until the backup
+  succeeds and sweeps stale leftovers on the next good run.
+- **Hooks**: `cmd_preexec`, `cmd_postexec`, `stop_on_postexec_error`,
+  `backup_exec`, `backup_script` (optional/required); disabled in local mode
+  unless `allow_local_hooks 1`.
+- **Decoupled sync**: `sync_first 1` + `snapback sync [dest]`, staging in
+  `.sync` with atomic promotion to the lowest slot.
+- **Remote/SSH**: `backup user@host:/path dest/`, `cmd_ssh`, `ssh_args`,
+  `one_fs` (`-x`), `--numeric-ids` on every rsync; restore stays local-only.
+- **`link_dest 1`**: rsync `--link-dest` builds the lowest slot (and `.sync`
+  staging via `.sync.new`).
+- **rsnapshot config compatibility**: `snapshot_root`, `rsync_short_args`,
+  `rsync_long_args`, `snapshot_root`, continuation lines, comma-separated
+  backup options, `verbose`/`loglevel`, ignored `cmd_rm`/`cmd_logger`/`cmd_du`,
+  explicit rejection of `linux_lvm_*`, typo suggestions.
+- **Operations**: `snapback configtest` (and `--json`), `logfile`, rsync
+  retries (`retries`/`retry_wait`), `snapback du`, `snapback report`,
+  `snapback diff-snapshots`, global `-v/-V/-D/-q` flags.
+- **Testing**: 376 tests including an `integration` lane running real
+  `rsync`/`cp` on Linux and macOS CI.
 
 ## Container Testing
 

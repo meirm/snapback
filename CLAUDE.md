@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **snapback** is a snapshot-based backup system written in Python 3.10+ that uses rsync and hard links to create space-efficient, incremental backups with multiple retention policies (hourly, daily, weekly, monthly).
 
-Version 2.0 is a complete rewrite in Python, replacing the original Bash implementation while maintaining 100% functional compatibility. The Python implementation features comprehensive testing (118 unit tests), proper error handling, and modern packaging via pip/uv.
+Version 2.2 adds rsnapshot parity (generic `retain` intervals, lockfile, lazy deletes, hooks, sync_first, remote/ssh, link_dest, rsnapshot config compatibility, `du`/`report`, `configtest`, verbosity flags) on top of the 2.0 Python rewrite. The Python implementation features comprehensive testing (376 tests including a real-binaries integration lane), proper error handling, and modern packaging via pip/uv.
 
 ## Core Architecture
 
@@ -42,21 +42,27 @@ monthly → week-4 becomes month-0
 
 ### Python Modules
 
-The Python implementation consists of nine core modules in `src/snapback/`:
+The Python implementation consists of ten core modules in `src/snapback/`:
 
-- **cli.py** (625 lines) - Command-line interface
-  - Argparse-based CLI with subcommands (init, hourly, recover, etc.)
+- **cli.py** - Command-line interface
+  - Argparse-based CLI with subcommands (init, hourly, sync, run, du, report,
+    diff-snapshots, configtest, recover, etc.)
+  - Global -v/-V/-D/-q verbosity flags, --json outputs where supported
   - Entry points for `snapback`, `snapls`, `snapdiff` commands
   - Help text and error message handling
 
-- **config.py** (219 lines) - Configuration management
+- **config.py** - Configuration management
   - Loads and validates `~/.snapshotrc` or custom config paths
-  - Environment variable support (`$SNAPSHOTRC`)
-  - Sample configuration generation
+  - Bash-style variables plus rsnapshot-style directives (`retain`, `backup`,
+    `backup_script`, `backup_exec`, `exclude`, `ssh_args`, `link_dest`, ...)
+  - Environment variable support (`$SNAPSHOTRC`), `include_conf`, sample generation
 
-- **backup.py** (184 lines) - Backup operations
-  - rsync orchestration for hourly, daily, weekly, monthly backups
-  - Hard link management via `cp -al`
+- **backup.py** - Backup operations
+  - rsync orchestration for any interval; sync_first staging, link_dest,
+    remote/ssh points
+  - Hooks: cmd_preexec/cmd_postexec, backup_exec, backup_script
+  - Hard link management via `cp -al` (or rsync --link-dest)
+  - Retries, failure tracking and non-zero exit propagation
   - Dry-run mode support
 
 - **snapshot.py** - Snapshot management
@@ -83,6 +89,8 @@ The Python implementation consists of nine core modules in `src/snapback/`:
 - **log.py** - Logger with optional `logfile` mirroring
 
 - **lock.py** - PID lockfile with stale-lock detection (`lockfile`, `stop_on_stale_lockfile`)
+
+- **report.py** - Inode-aware disk usage (`du`) and snapshot change reports (`report`)
 
 ### Configuration System
 
@@ -189,11 +197,15 @@ Find installation path with: `which snapback`
 
 ### Testing
 
-The project has comprehensive test coverage:
+The project has comprehensive test coverage (376 tests):
 
 ```bash
 # Run all tests
 pytest tests/ -v
+
+# Run only the real-binary integration lane (rsync/cp)
+pytest -m integration tests/integration -v
+make test-integration
 
 # Run specific test module
 pytest tests/test_cli.py -v

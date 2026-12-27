@@ -4,8 +4,9 @@
 giving up snapback's differentiators (project-local mode, guardrails, restore
 commands, gitignore awareness, Python packaging).
 
-**Status of this document:** proposal. Each phase is independently shippable and
-tested before the next one starts.
+**Status of this document:** implemented in 2.2.0. All phases (0-9) are complete,
+tested (376 tests total, including an 8-test real-binary integration lane) and
+shipped; each phase has its own commit on `master`.
 
 ---
 
@@ -605,7 +606,7 @@ fast (~7s including the integration lane).
 | 8 | Integration test lane | 1 d | 1, 2, 3, 5 |
 | 9 | Docs + 2.2.0 release | ½ d | all |
 
-**Total:** ~7–8 focused days. Each phase is a separate commit series on `master`
+**Total:** ~7–8 focused days. **Status: all phases implemented in 2.2.0.** Each phase is a separate commit series on `master`
 (or a branch per phase if preferred), pushed only when its tests are green.
 
 Suggested first cut if we want value early: **Phase 1 + Phase 2** (hooks and
