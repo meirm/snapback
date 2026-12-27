@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import List, Optional
 
-from .config import BackupPoint, Config, ExecPoint
+from .config import BackupPoint, Config, ExecPoint, is_remote_source
 from .log import log
 from .snapshot import SnapshotManager
 from .utils import run_command, safe_rmtree, validate_workspace_path
@@ -61,7 +61,17 @@ class BackupManager:
         Returns:
             Argument list ready for subprocess.
         """
-        cmd = [self.config.cmd_rsync, "-a", "-v"]
+        cmd = [self.config.cmd_rsync, "-a", "-v", "--numeric-ids"]
+
+        if self.config.one_fs:
+            cmd.append("-x")
+
+        if is_remote_source(source):
+            ssh_cmd = self.config.cmd_ssh
+            ssh_extra = self.config.ssh_args_list
+            if ssh_extra:
+                ssh_cmd = " ".join([ssh_cmd, *[shlex.quote(a) for a in ssh_extra]])
+            cmd.extend(["-e", ssh_cmd])
 
         if dry_run:
             cmd.append("--dry-run")
@@ -360,7 +370,7 @@ class BackupManager:
                 continue
 
             source_path = Path(point.source).expanduser()
-            if not source_path.exists():
+            if not is_remote_source(point.source) and not source_path.exists():
                 message = f"Warning: Source directory does not exist: {point.source}"
                 log.warning(message)
                 self.failures.append(message)
@@ -368,7 +378,11 @@ class BackupManager:
 
             # Validate source directory is within workspace in local mode
             # Only validate if we have a valid workspace_root (config has config_path set)
-            if self.workspace_root and self.config.config_path:
+            if (
+                not is_remote_source(point.source)
+                and self.workspace_root
+                and self.config.config_path
+            ):
                 try:
                     validate_workspace_path(
                         source_path, self.workspace_root, "backup source directory"

@@ -647,6 +647,10 @@ def cmd_configtest(args: argparse.Namespace) -> int:
             print(f"Error: cp binary not found: {config.cmd_cp}", file=sys.stderr)
             return 1
 
+    if config.has_remote_points and not shutil.which(config.cmd_ssh):
+        print(f"Error: ssh binary not found: {config.cmd_ssh}", file=sys.stderr)
+        return 1
+
     for point in config.iter_sources():
         source = Path(point.source).expanduser()
         if not source.exists():

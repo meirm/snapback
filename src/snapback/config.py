@@ -79,6 +79,25 @@ class ExecPoint:
         return self.importance == "required"
 
 
+def is_remote_source(source: str) -> bool:
+    """Return True if a backup source is a remote rsync/ssh source.
+
+    Matches rsync's own heuristic: a colon before any slash is remote
+    (``host:/path``, ``user@host:/path``, ``host::module``), and ``rsync://``
+    URLs are remote. Local paths that contain a colon must start with ``/``,
+    ``./`` or ``../``.
+    """
+    if source.startswith("rsync://"):
+        return True
+    if source.startswith(("/", "./", "../")):
+        return False
+    colon = source.find(":")
+    if colon <= 0:
+        return False
+    slash = source.find("/")
+    return slash == -1 or colon < slash
+
+
 def _default_dest_for(source: str) -> str:
     """Derive the snapshot destination path for a source directory.
 
@@ -154,6 +173,9 @@ class Config:
         stop_on_postexec_error: bool = False,
         allow_local_hooks: bool = False,
         sync_first: bool = False,
+        one_fs: bool = False,
+        cmd_ssh: Optional[str] = None,
+        ssh_args: str = "",
     ):
         """
         Initialize configuration.
@@ -190,6 +212,9 @@ class Config:
             stop_on_postexec_error: Treat a failing postexec command as a failure
             allow_local_hooks: Permit hook commands in project-local mode
             sync_first: Sync into <TARGETBASE>/.sync; intervals only rotate
+            one_fs: Add -x to rsync (do not cross filesystems)
+            cmd_ssh: Path/name of the ssh binary (default: ``ssh``)
+            ssh_args: Extra ssh arguments (string, shell-quoted)
         """
         self.target_base = os.path.expanduser(targetbase)  # Use target_base for consistency
         self.rsync_params = rsync_params
@@ -224,6 +249,9 @@ class Config:
         self.stop_on_postexec_error = bool(stop_on_postexec_error)
         self.allow_local_hooks = bool(allow_local_hooks)
         self.sync_first = bool(sync_first)
+        self.one_fs = bool(one_fs)
+        self.cmd_ssh = cmd_ssh or "ssh"
+        self.ssh_args = ssh_args or ""
 
         # Intervals
         if intervals:
@@ -320,6 +348,15 @@ class Config:
                 )
             seen_dests[exec_point.dest] = f"backup_script '{exec_point.command}'"
 
+        # Remote sources are not allowed in project-local mode
+        if self.is_local:
+            for point in points:
+                if is_remote_source(point.source):
+                    raise ConfigError(
+                        f"Remote backup sources are not allowed in project-local mode: "
+                        f"{point.source}. Use global mode for remote backups."
+                    )
+
         # Project-local mode: hooks execute arbitrary commands, so they must be
         # explicitly enabled in a cloned repository's ./.snapshotrc.
         hooks_configured = bool(
@@ -403,10 +440,15 @@ class Config:
                             f"Workspace root: {workspace_root}"
                         )
         else:
-            # In non-local mode, require absolute paths
+            # In non-local mode, require absolute local paths; remote sources
+            # are validated by their own rules (explicit destination, etc.)
             for d in self.dirs:
+                if is_remote_source(d):
+                    continue
                 if not os.path.isabs(d):
-                    raise ConfigError(f"Directory must be absolute path in global mode: {d}")
+                    raise ConfigError(
+                        f"Directory must be absolute path in global mode: {d}"
+                    )
 
             if not os.path.isabs(self.target_base):
                 raise ConfigError(
@@ -472,6 +514,16 @@ class Config:
     # ------------------------------------------------------------------
     # Interval helpers
     # ------------------------------------------------------------------
+
+    @property
+    def ssh_args_list(self) -> List[str]:
+        """Extra ssh arguments as a list."""
+        return shlex.split(self.ssh_args) if self.ssh_args else []
+
+    @property
+    def has_remote_points(self) -> bool:
+        """True if any configured backup point is remote."""
+        return any(is_remote_source(p.source) for p in self.iter_sources())
 
     @property
     def interval_names(self) -> List[str]:
@@ -694,6 +746,12 @@ class Config:
 
         # Build the ordered point list: DIRS entries first, then directives in
         # the order they appear in the file (backup, backup_exec, backup_script).
+        for d in dirs:
+            if is_remote_source(d):
+                raise ConfigError(
+                    f"Remote source '{d}' must use a 'backup <source> <dest>' line "
+                    f"with an explicit destination."
+                )
         dirs_points = [
             BackupPoint(source=os.path.expanduser(d), dest=_default_dest_for(d))
             for d in dirs
@@ -753,6 +811,9 @@ class Config:
             stop_on_postexec_error=settings.get("stop_on_postexec_error", False),
             allow_local_hooks=settings.get("allow_local_hooks", False),
             sync_first=settings.get("sync_first", False),
+            one_fs=settings.get("one_fs", False),
+            cmd_ssh=settings.get("cmd_ssh"),
+            ssh_args=settings.get("ssh_args", ""),
         )
 
     @staticmethod
@@ -947,6 +1008,16 @@ class Config:
                 parsed["settings"]["sync_first"] = cls._parse_bool(
                     args, err, "sync_first"
                 )
+            elif directive == "one_fs":
+                parsed["settings"]["one_fs"] = cls._parse_bool(args, err, "one_fs")
+            elif directive == "cmd_ssh":
+                if not args:
+                    err("cmd_ssh requires a path")
+                parsed["settings"]["cmd_ssh"] = args[0]
+            elif directive == "ssh_args":
+                if not args:
+                    err("ssh_args requires at least one argument")
+                parsed["settings"]["ssh_args"] = shlex.join(args)
             elif directive == "stop_on_stale_lockfile":
                 parsed["settings"]["stop_on_stale_lockfile"] = cls._parse_bool(
                     args, err, "stop_on_stale_lockfile"
@@ -1036,6 +1107,12 @@ class Config:
         else:
             dest_raw = dest_token
             option_tokens = options
+
+        if is_remote_source(source) and not dest_raw.strip("/ "):
+            err(
+                "remote backup sources require an explicit destination: "
+                "backup <user@host:/path> <dest>"
+            )
 
         point.dest = _normalize_dest(dest_raw, source)
 
@@ -1140,4 +1217,11 @@ RSYNC_PARAMS='--max-size=1.5m'
 # Decouple rsync from rotation: `snapback sync` fills <TARGETBASE>/.sync,
 # `snapback hourly` only rotates and promotes .sync to hour-0.
 #sync_first 1
+
+# Remote (ssh) backup points. Remote sources require an explicit destination
+# and are rejected in project-local mode.
+#cmd_ssh /usr/bin/ssh
+#ssh_args -p 22 -i /root/.ssh/backup
+#one_fs 1
+#backup root@files.example.com:/etc/ files.example.com/etc/
 """

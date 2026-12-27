@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 
-from .config import Config
+from .config import Config, is_remote_source
 from .log import log
 from .snapshot import SnapshotManager
 from .utils import is_internal_snapshot_dir, run_command, safe_rmtree, validate_workspace_path
@@ -79,6 +79,13 @@ class RecoveryManager:
 
         # Recover each backed-up directory
         for point in self.config.iter_sources():
+            if is_remote_source(point.source):
+                log.warning(
+                    "Warning: skipping remote backup point (restore over ssh is "
+                    f"not supported): {point.source}"
+                )
+                continue
+
             source_path = Path(point.source).expanduser()
             snapshot_subdir = (
                 snapshot_path / point.dest if point.dest else snapshot_path
@@ -152,6 +159,13 @@ class RecoveryManager:
 
         # Recover each backed-up directory
         for point in self.config.iter_sources():
+            if is_remote_source(point.source):
+                log.warning(
+                    "Warning: skipping remote backup point (restore over ssh is "
+                    f"not supported): {point.source}"
+                )
+                continue
+
             source_path = Path(point.source).expanduser()
             snapshot_subdir = (
                 snapshot_path / point.dest if point.dest else snapshot_path
@@ -245,6 +259,8 @@ class RecoveryManager:
         # The path in hour-0 is: hour-0/<dest>/<relative_path>
         deleted = False
         for point in self.config.iter_sources():
+            if is_remote_source(point.source):
+                continue
             source_path = Path(point.source).expanduser()
 
             # Check if the target path is under this source directory
