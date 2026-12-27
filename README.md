@@ -97,6 +97,8 @@ The modern Python 3.10+ implementation features comprehensive testing (274 unit 
   - `cmd_ssh`, `ssh_args`, `--numeric-ids`, `one_fs` (`-x`)
 
 - **Operational Extras**
+  - `snapback du [snapshot] [--dest] [--json]` reports inode-aware disk usage
+  - `snapback report [a b] [--json]` reports added/changed/deleted files
   - `snapback configtest` validates configuration without running a backup
   - Durable timestamped log file via `logfile`
   - Configurable rsync retries (`retries`, `retry_wait`)
@@ -240,7 +242,39 @@ snapback recover --keep-existing hour-2  # restore only what is missing
 snapback recover hour-2                  # full rollback of the tracked tree
 ```
 
-### How It Works
+#### Disk Usage and Change Reports
+
+```bash
+# Size of every snapshot slot, with hard links counted once
+snapback du
+
+# Size of one snapshot (broken down per backup point destination)
+snapback du day-0
+
+# Size of one backup point across all snapshots
+snapback du --dest host/etc
+
+# Added / changed / deleted files between the two newest snapshots
+snapback report
+
+# Explicit pair (newer, older) and machine-readable output
+snapback report hour-0 hour-1 --json
+snapback du --json
+```
+
+- `du` reports both **apparent** size (`st_size`) and **disk** size
+  (`st_blocks * 512`). Within a snapshot, hard links are counted once; the
+  "Unique" total counts each inode once across all snapshots (the space the
+  whole tree really uses), while "Sum of snapshots" adds the per-snapshot
+  totals (what a full copy of each would be).
+- `report` compares two snapshots file-by-file using inodes for a fast
+  unchanged check, then size+mtime, and prints counts and byte totals for
+  added, changed, deleted and unchanged files.
+- Internal directories (`_delete.*`, `.sync`, `.sync.new`, `.sync.old`, `tmp`)
+  and empty placeholders are ignored. Both commands are read-only and take no
+  lock.
+
+## How It Works
 
 When you run `snapback init` in a git repository:
 

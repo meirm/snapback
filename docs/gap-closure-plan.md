@@ -475,14 +475,15 @@ link_dest 1
 **Why:** ops visibility rsnapshot provides via `rsnapshot du` and
 `rsnapreport.pl`.
 
-### CLI surface
+### CLI surface (as implemented)
 
 ```bash
-snapback du                     # apparent size per snapshot slot + total
-snapback du day-0               # size of one snapshot (or a path inside snapshots)
-snapback du --dest host/etc     # compare one backup point across snapshots
-snapback report                 # files/bytes added, changed, deleted between newest slots
-snapback report hour-0 hour-1   # explicit pair
+snapback du                     # unique + summed usage per snapshot slot
+snapback du day-0               # one snapshot, broken down per destination
+snapback du --dest host/etc     # one backup point across all snapshots
+snapback report                 # added/changed/deleted between the two newest snapshots
+snapback report hour-0 hour-1   # explicit pair (newer, older)
+# both accept --json
 ```
 
 ### Semantics

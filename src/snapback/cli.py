@@ -4,6 +4,7 @@ This module provides the main CLI entry points for snapback operations.
 """
 
 import argparse
+import json
 import shutil
 import sys
 from pathlib import Path
@@ -17,11 +18,21 @@ from .gitignore import ensure_gitignore_entries
 from .lock import LockError, LockFile
 from .log import configure_logging, log
 from .recovery import RecoveryManager
+from .report import (
+    compare_snapshot_trees,
+    default_report_pair,
+    format_change_report,
+    format_du_report,
+    format_single_du,
+    snapshot_usage,
+    usage_for_snapshot,
+)
 from .snapshot import SnapshotManager
 from .utils import (
     find_file_in_snapshots,
     format_file_listing,
     get_snapshot_age_description,
+    is_internal_snapshot_dir,
     sort_snapshots_by_age,
 )
 
@@ -224,6 +235,42 @@ def create_parser() -> argparse.ArgumentParser:
         "--tags",
         action="store_true",
         help="List only tagged snapshots",
+    )
+
+    # du command
+    parser_du = subparsers.add_parser(
+        "du",
+        help="Show snapshot disk usage (hard links counted once)",
+    )
+    parser_du.add_argument(
+        "snapshot",
+        nargs="?",
+        help="Optional snapshot name (e.g. day-0) to show instead of all snapshots",
+    )
+    parser_du.add_argument(
+        "--dest",
+        help="Restrict to one backup point destination (e.g. host/etc)",
+    )
+    parser_du.add_argument(
+        "--json",
+        action="store_true",
+        help="Output machine-readable JSON",
+    )
+
+    # report command
+    parser_report = subparsers.add_parser(
+        "report",
+        help="Report added/changed/deleted files between two snapshots",
+    )
+    parser_report.add_argument(
+        "snapshots",
+        nargs="*",
+        help="Two snapshot names to compare (newer then older); default: two newest",
+    )
+    parser_report.add_argument(
+        "--json",
+        action="store_true",
+        help="Output machine-readable JSON",
     )
 
     # diff command
@@ -851,6 +898,83 @@ def cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_du(args: argparse.Namespace) -> int:
+    """Show disk usage of snapshots.
+
+    Args:
+        args: Parsed command-line arguments
+
+    Returns:
+        Exit code (0 for success)
+    """
+    config = load_config(args.config)
+    base = Path(config.target_base)
+    snapshot = getattr(args, "snapshot", None)
+    dest = getattr(args, "dest", None)
+    as_json = getattr(args, "json", False)
+
+    if snapshot:
+        if is_internal_snapshot_dir(snapshot):
+            print(f"Error: not a snapshot: {snapshot}", file=sys.stderr)
+            return 1
+        if not (base / snapshot).exists():
+            print(f"Error: snapshot does not exist: {snapshot}", file=sys.stderr)
+            return 1
+        result = usage_for_snapshot(config, snapshot, dest)
+        lines = format_single_du(result)
+    else:
+        result = snapshot_usage(config, dest)
+        lines = format_du_report(result)
+
+    if as_json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print("\n".join(lines))
+    return 0
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    """Report added/changed/deleted files between two snapshots.
+
+    Args:
+        args: Parsed command-line arguments
+
+    Returns:
+        Exit code (0 for success)
+    """
+    config = load_config(args.config)
+    base = Path(config.target_base)
+    names = list(getattr(args, "snapshots", None) or [])
+    as_json = getattr(args, "json", False)
+
+    try:
+        if len(names) == 0:
+            newer, older = default_report_pair(config)
+        elif len(names) == 2:
+            newer, older = names
+        else:
+            raise ValueError(
+                "report takes either no snapshot names (two newest) or exactly two"
+            )
+
+        for name in (newer, older):
+            if is_internal_snapshot_dir(name):
+                raise ValueError(f"Not a snapshot: {name}")
+            if not (base / name).exists():
+                raise FileNotFoundError(f"Snapshot does not exist: {name}")
+
+        result = compare_snapshot_trees(base / newer, base / older)
+    except (ValueError, FileNotFoundError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+    if as_json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print("\n".join(format_change_report(result)))
+    return 0
+
+
 def cmd_diff(args: argparse.Namespace) -> int:
     """Compare file with previous version.
 
@@ -908,6 +1032,8 @@ def main() -> int:
         "delete": cmd_delete,
         "list": cmd_list,
         "diff": cmd_diff,
+        "du": cmd_du,
+        "report": cmd_report,
     }
 
     handler = command_map.get(args.command)
