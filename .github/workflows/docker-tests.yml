@@ -112,6 +112,14 @@ jobs:
           cache-to: type=gha,mode=max
           load: true
 
+      - name: Verify named volumes are writable
+        run: |
+          docker run --rm \
+            -v snapback-test-data:/home/snapback/test_data \
+            -v snapback-snapshots:/home/snapback/.Snapshots \
+            snapback:test \
+            sh -c 'test "$(id -u)" -ne 0 && touch /home/snapback/test_data/.writable /home/snapback/.Snapshots/.writable && rm /home/snapback/test_data/.writable /home/snapback/.Snapshots/.writable'
+
       - name: Generate test data
         run: |
           docker run --rm \
