@@ -182,16 +182,20 @@ jobs:
             snapback:test \
             bash -c "
               /app/docker/generate-test-data.sh &&
+              chmod u+r /home/snapback/test_data/permissions/noread_200.txt &&
+              printf '%s\n' 'DIRS=/home/snapback/test_data' 'TARGETBASE=/home/snapback/.Snapshots' > /home/snapback/.snapshotrc &&
               echo 'Source size:' &&
               du -sh /home/snapback/test_data &&
-              snapback --init &&
-              snapback --hourly &&
-              snapback --hourly &&
-              snapback --hourly &&
+              snapback init --global &&
+              snapback hourly &&
+              snapback hourly &&
+              snapback hourly &&
               echo 'Snapshot size (3 hourly):' &&
               du -sh /home/snapback/.Snapshots &&
               echo 'Hard link verification:' &&
-              find /home/snapback/.Snapshots -type f -links +1 | wc -l
+              find /home/snapback/.Snapshots -type f -links +1 | wc -l &&
+              test /home/snapback/.Snapshots/hour-0/test_data/large_files/file_1MB.bin -ef /home/snapback/.Snapshots/hour-1/test_data/large_files/file_1MB.bin &&
+              test /home/snapback/.Snapshots/hour-1/test_data/large_files/file_1MB.bin -ef /home/snapback/.Snapshots/hour-2/test_data/large_files/file_1MB.bin
             "
 
       - name: Cleanup benchmark volumes
