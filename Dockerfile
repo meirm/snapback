@@ -58,6 +58,9 @@ COPY --chown=snapback:snapback docker/ ./docker/
 # Install development dependencies
 RUN uv sync --all-extras
 
+# Named volumes inherit ownership from these directories on first use
+RUN mkdir -p /home/snapback/.Snapshots /home/snapback/test_data
+
 # Set environment variables for testing
 ENV PYTHONUNBUFFERED=1
 ENV PYTEST_ADDOPTS="-v --color=yes"
